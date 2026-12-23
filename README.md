@@ -1,6 +1,7 @@
 # 自律岛（Discipline Island）
 
-Android 原生应用。版本：0.5.0。
+- Android 原生应用（`DisciplineIsland/` 即本仓库根目录的 `app/` 等模块）：版本 0.5.0。
+- Windows 桌面版（`windows/`）：版本 0.5.0-win，PySide6 实现的同款置顶悬浮窗，见 [windows/README.md](windows/README.md)。
 
 ## 当前实现
 - Kotlin + Jetpack Compose 主界面，默认浅色背景；右上角小按钮可自定义应用背景色（带快捷预设与取色器），界面配色、状态栏随背景明暗自适应
@@ -76,3 +77,26 @@ Android 原生应用。版本：0.5.0。
 
 ## GitHub Actions 云端构建
 仓库包含 `.github/workflows/android-ci.yml`，推送后会自动构建并上传 `app-debug.apk` Artifact。
+
+## Windows 桌面版（windows/）
+
+同一个「自律岛」悬浮窗的 Windows 桌面实现，功能与 Android 版 0.5.0 对应：
+
+- 无边框、始终置顶、透明背景的悬浮窗，支持按住拖动、右下角缩放、双击折叠/展开、右键菜单
+- 右上角小按钮：长按 0.45 秒锁定/解锁位置，折叠成圆点后依然保留
+- 四种形态（卡片 / 胶囊 / 贴纸 / 圆点）、四种图画来源（无图画 / 内置纹样 5 种 / 本地图片 / 生长图画 1·7·14·21 天）
+- 显示内容模块独立开关：时钟、自定义文字、倒计时、打卡进度
+- 6 套皮肤预设 + 24 色背景 / 16 色文字 + 自定义取色、不透明度、字号、圆角、12 种字体
+- 多任务打卡（每天 / 每周 N 次）、补签、连续天数、单任务与全部任务的月历热力图、月份切换、本周 / 本月统计、每日一句
+- 数据保存在 `%APPDATA%\DisciplineIsland\state.json`，纯本地、不联网
+- 关闭设置窗口后缩到系统托盘，悬浮窗继续显示
+
+源码在 `windows/`，用 Python 3.10+ 重新打包：
+
+```
+cd windows
+python -m pip install PySide6-Essentials pyinstaller
+python -m PyInstaller --noconfirm --clean --onefile --windowed --icon assets/icon.ico --add-data "assets;assets" --name "DisciplineIsland" main.py
+```
+
+Release 中提供打包好的 `DisciplineIsland-Windows-v0.5.0.exe` 单文件，双击即用，无需安装 Python。
