@@ -17,18 +17,33 @@ import java.util.UUID
 object IslandPrefs {
     const val PREFS = "island_settings"
 
+    // Overlay form (silhouette) options
+    const val FORM_CARD = "card"
+    const val FORM_CAPSULE = "capsule"
+    const val FORM_STICKER = "sticker"
+    const val FORM_DOT = "dot"
+
+    // Picture options
+    const val PICTURE_NONE = "none"
+    const val PICTURE_PATTERN = "pattern"
+    const val PICTURE_PHOTO = "photo"
+    const val PICTURE_GROWTH = "growth"
+
     // Appearance
     const val KEY_BG = "overlay_bg"
     const val KEY_TEXT = "overlay_text"
     const val KEY_ALPHA = "overlay_alpha"
     const val KEY_TEXT_SIZE = "overlay_text_size"
     const val KEY_FONT = "overlay_font"
+    const val KEY_RADIUS = "overlay_radius"
 
     // Window position / size
     const val KEY_X = "overlay_x"
     const val KEY_Y = "overlay_y"
     const val KEY_W = "overlay_width"
     const val KEY_H = "overlay_height"
+    const val KEY_POS_FRAC_X = "overlay_pos_frac_x"
+    const val KEY_POS_FRAC_Y = "overlay_pos_frac_y"
 
     // Content modules (each one is a switch in the app)
     const val KEY_SHOW_CLOCK = "show_clock"
@@ -37,6 +52,23 @@ object IslandPrefs {
     const val KEY_SHOW_COUNTDOWN = "show_countdown"
     const val KEY_COUNTDOWN_TARGET = "countdown_target"
     const val KEY_SHOW_CHECKIN = "show_checkin"
+
+    // Pause
+    const val KEY_PAUSE_UNTIL = "pause_until"
+
+    // Overlay form, small handle and picture
+    const val KEY_FORM = "overlay_form"
+    const val KEY_SHOW_HANDLE = "overlay_show_handle"
+    const val KEY_LOCKED = "overlay_locked"
+    const val KEY_PICTURE = "overlay_picture"
+    const val KEY_PATTERN = "overlay_pattern"
+    const val KEY_PHOTO_PATH = "overlay_photo_path"
+    const val KEY_SCRIM = "overlay_scrim"
+
+    // App UI
+    const val KEY_APP_BG = "app_bg"
+    const val KEY_QUOTE_INDEX = "quote_index"
+    const val KEY_QUOTE_DAY = "quote_day"
 
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -47,10 +79,32 @@ object OverlayState {
     var running by mutableStateOf(false)
 }
 
+data class FormOption(val id: String, val name: String, val hint: String)
+
+/** Options shown in the app for the four overlay forms, pictures and built-in patterns. */
+object OverlayOptions {
+    val forms = listOf(
+        FormOption(IslandPrefs.FORM_CARD, "卡片", "多行文字，经典样式"),
+        FormOption(IslandPrefs.FORM_CAPSULE, "胶囊", "单行显示，一行讲完"),
+        FormOption(IslandPrefs.FORM_STICKER, "贴纸", "带图画的小徽章，图画在上、文字在下"),
+        FormOption(IslandPrefs.FORM_DOT, "圆点", "只留一个关键数字，双击可临时折叠")
+    )
+    val patterns = listOf("斜纹", "波点", "格纹", "纸纹", "星空")
+    val pictures = listOf(
+        IslandPrefs.PICTURE_NONE to "无图画",
+        IslandPrefs.PICTURE_PATTERN to "内置纹样",
+        IslandPrefs.PICTURE_PHOTO to "相册图片",
+        IslandPrefs.PICTURE_GROWTH to "生长图画"
+    )
+}
+
 data class TaskItem(
     val id: String,
     val name: String,
-    val dates: List<String>
+    val dates: List<String>,
+    /** "daily" or "weekly" */
+    val freq: String = "daily",
+    val weeklyTarget: Int = 3
 )
 
 object TaskStore {
@@ -72,7 +126,13 @@ object TaskStore {
                 obj.optJSONArray("dates")?.let { d ->
                     for (j in 0 until d.length()) dates.add(d.getString(j))
                 }
-                TaskItem(obj.optString("id"), obj.optString("name"), dates)
+                TaskItem(
+                    obj.optString("id"),
+                    obj.optString("name"),
+                    dates,
+                    obj.optString("freq", "daily").ifEmpty { "daily" },
+                    obj.optInt("weeklyTarget", 3).coerceIn(1, 7)
+                )
             }
         } catch (e: Exception) {
             emptyList()
@@ -86,6 +146,8 @@ object TaskStore {
             o.put("id", t.id)
             o.put("name", t.name)
             o.put("dates", JSONArray(t.dates))
+            o.put("freq", t.freq)
+            o.put("weeklyTarget", t.weeklyTarget)
             arr.put(o)
         }
         prefs.edit().putString(KEY_TASKS, arr.toString()).apply()
@@ -112,6 +174,93 @@ object TaskStore {
         val next = if (day in t.dates) t.dates - day else t.dates + day
         return t.copy(dates = next.sorted())
     }
+
+    /** Toggle one specific day (make-up check-in / undo). Future days are ignored. */
+    fun toggleDate(t: TaskItem, day: String): TaskItem {
+        if (day > today()) return t
+        val next = if (day in t.dates) t.dates - day else t.dates + day
+        return t.copy(dates = next.sorted())
+    }
+
+    /** Key of the Monday of the current week (weeks run Monday to Sunday). */
+    fun weekStartKey(now: Calendar = Calendar.getInstance()): String {
+        // Calendar.DAY_OF_WEEK: Sunday=1 ... Saturday=7  ->  offset from Monday: Mon=0 ... Sun=6
+        val offset = (now.get(Calendar.DAY_OF_WEEK) + 5) % 7
+        val cal = (now.clone() as Calendar).apply {
+            add(Calendar.DAY_OF_YEAR, -offset)
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0)
+        }
+        return dayFormat().format(cal.time)
+    }
+
+    /** Monday-to-today count for weekly tasks. */
+    fun weekCount(t: TaskItem): Int {
+        val start = weekStartKey()
+        val todayKey = today()
+        return t.dates.count { it in start..todayKey }
+    }
+
+    /** Total check-in records across all tasks in the current week (Mon..today). */
+    fun weekTotal(tasks: List<TaskItem>): Int {
+        val start = weekStartKey()
+        val todayKey = today()
+        return tasks.sumOf { t -> t.dates.count { it in start..todayKey } }
+    }
+
+    fun monthPrefix(year: Int, month0: Int): String = String.format(Locale.US, "%04d-%02d-", year, month0 + 1)
+
+    /** Check-in records for one task in the given month. */
+    fun countInMonth(t: TaskItem, year: Int, month0: Int): Int {
+        val prefix = monthPrefix(year, month0)
+        return t.dates.count { it.startsWith(prefix) }
+    }
+
+    /** Check-in records for all tasks in the given month. */
+    fun totalInMonth(tasks: List<TaskItem>, year: Int, month0: Int): Int =
+        tasks.sumOf { countInMonth(it, year, month0) }
+
+    /** Number of distinct days with at least one check-in in the given month. */
+    fun daysCheckedInMonth(tasks: List<TaskItem>, year: Int, month0: Int): Int {
+        val prefix = monthPrefix(year, month0)
+        return tasks.flatMap { it.dates }.filter { it.startsWith(prefix) }.distinct().size
+    }
+
+    fun totalThisMonth(tasks: List<TaskItem>): Int {
+        val cal = Calendar.getInstance()
+        return totalInMonth(tasks, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH))
+    }
+
+    /** Single source of truth for "this task is done for its period". */
+    fun isTaskDone(t: TaskItem): Boolean =
+        if (t.freq == "weekly") weekCount(t) >= t.weeklyTarget else isCheckedToday(t)
+
+    /** Highest active streak across all tasks (run ending today or yesterday). */
+    fun bestCurrentStreak(tasks: List<TaskItem>): Int =
+        tasks.maxOfOrNull { streak(it) } ?: 0
+
+    /** Longest consecutive-day run across all tasks. */
+    fun maxStreak(tasks: List<TaskItem>): Int {
+        var best = 0
+        val fmt = dayFormat()
+        tasks.forEach { t ->
+            val sorted = t.dates.distinct().sorted()
+            var run = 0
+            var prev: Date? = null
+            sorted.forEach { day ->
+                val date = try { fmt.parse(day) } catch (e: Exception) { null } ?: return@forEach
+                if (prev != null) {
+                    val cal = Calendar.getInstance().apply { time = prev }
+                    cal.add(Calendar.DAY_OF_YEAR, 1)
+                    run = if (fmt.format(cal.time) == day) run + 1 else 1
+                } else {
+                    run = 1
+                }
+                prev = date
+                if (run > best) best = run
+            }
+        }
+        return best
+    }
 }
 
 /** Text builders shared by the in-app preview and the real floating window. */
@@ -136,8 +285,54 @@ object DisplayFormat {
     fun checkinText(prefs: SharedPreferences): String {
         val tasks = TaskStore.load(prefs)
         if (tasks.isEmpty()) return "还没有打卡任务"
-        val done = tasks.count { TaskStore.isCheckedToday(it) }
+        val done = tasks.count { TaskStore.isTaskDone(it) }
         return "今日打卡 $done/${tasks.size}"
+    }
+
+    /** Single-line content for the capsule form. */
+    fun capsuleText(prefs: SharedPreferences, now: Long = System.currentTimeMillis()): String {
+        val parts = mutableListOf<String>()
+        if (prefs.getBoolean(IslandPrefs.KEY_SHOW_CLOCK, true)) {
+            parts.add(SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now)))
+        }
+        if (prefs.getBoolean(IslandPrefs.KEY_SHOW_TEXT, false)) {
+            val t = prefs.getString(IslandPrefs.KEY_CUSTOM_TEXT, "")?.trim().orEmpty().replace("\n", " ")
+            if (t.isNotEmpty()) parts.add(t)
+        }
+        if (prefs.getBoolean(IslandPrefs.KEY_SHOW_COUNTDOWN, false)) {
+            parts.add(countdownText(prefs.getLong(IslandPrefs.KEY_COUNTDOWN_TARGET, 0L), now))
+        }
+        if (prefs.getBoolean(IslandPrefs.KEY_SHOW_CHECKIN, false)) {
+            parts.add(checkinText(prefs))
+        }
+        return if (parts.isEmpty()) "自律岛" else parts.joinToString(" · ")
+    }
+
+    /** One compact value for the dot form, picking the most informative module. */
+    fun dotText(prefs: SharedPreferences, now: Long = System.currentTimeMillis()): String {
+        val target = prefs.getLong(IslandPrefs.KEY_COUNTDOWN_TARGET, 0L)
+        if (prefs.getBoolean(IslandPrefs.KEY_SHOW_COUNTDOWN, false) && target > now) {
+            val diff = target - now
+            val days = diff / 86_400_000L
+            if (days >= 1) return "${days}天"
+            val hours = (diff % 86_400_000L) / 3_600_000L
+            val minutes = (diff % 3_600_000L) / 60_000L
+            return "${two(hours)}:${two(minutes)}"
+        }
+        if (prefs.getBoolean(IslandPrefs.KEY_SHOW_CHECKIN, false)) {
+            val tasks = TaskStore.load(prefs)
+            if (tasks.isNotEmpty()) {
+                return "${tasks.count { TaskStore.isTaskDone(it) }}/${tasks.size}"
+            }
+        }
+        if (prefs.getBoolean(IslandPrefs.KEY_SHOW_CLOCK, true)) {
+            return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(now))
+        }
+        val custom = prefs.getString(IslandPrefs.KEY_CUSTOM_TEXT, "")?.trim().orEmpty()
+        if (prefs.getBoolean(IslandPrefs.KEY_SHOW_TEXT, false) && custom.isNotEmpty()) {
+            return custom.replace("\n", " ").take(3)
+        }
+        return "岛"
     }
 
     fun targetDateText(target: Long): String {

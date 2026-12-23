@@ -7,48 +7,70 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.disciplineisland.app.DisplayFormat
+import com.disciplineisland.app.Growth
+import com.disciplineisland.app.IslandArtDrawable
+import com.disciplineisland.app.IslandBackgroundDrawable
+import com.disciplineisland.app.IslandFonts
 import com.disciplineisland.app.IslandPrefs
 import com.disciplineisland.app.OverlayState
+import com.disciplineisland.app.PhotoStore
+import com.disciplineisland.app.TaskStore
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 class OverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private var overlayView: FrameLayout? = null
     private var content: LinearLayout? = null
+    private var artView: View? = null
+    private var capsuleView: TextView? = null
     private var clockView: TextView? = null
     private var textView: TextView? = null
     private var countdownView: TextView? = null
     private var checkinView: TextView? = null
     private var dotView: TextView? = null
+    private var handleBox: FrameLayout? = null
+    private var handleDot: View? = null
     private var collapsed = false
     private lateinit var params: WindowManager.LayoutParams
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var settingsListener: SharedPreferences.OnSharedPreferenceChangeListener
+    private var cachedPhotoPath: String? = null
+    private var cachedPhoto: Bitmap? = null
 
     private val ticker = object : Runnable {
         override fun run() {
             refreshDynamicText()
             handler.postDelayed(this, 1000L)
         }
+    }
+
+    private val resumeRunnable = Runnable {
+        applyAppearance()
+        syncTicker()
     }
 
     override fun onCreate() {
@@ -60,6 +82,7 @@ class OverlayService : Service() {
         settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
             handler.post {
                 applyAppearance()
+                applyPositionFromFrac()
                 syncTicker()
             }
         }
@@ -74,6 +97,7 @@ class OverlayService : Service() {
             }
             ACTION_UPDATE -> {
                 applyAppearance()
+                applyPositionFromFrac()
                 syncTicker()
                 return START_STICKY
             }
@@ -85,17 +109,27 @@ class OverlayService : Service() {
     private fun showOverlay() {
         if (overlayView != null) return
         val prefs = IslandPrefs.prefs(this)
-        val savedX = prefs.getInt(IslandPrefs.KEY_X, dp(24))
-        val savedY = prefs.getInt(IslandPrefs.KEY_Y, dp(160))
         val savedW = prefs.getInt(IslandPrefs.KEY_W, dp(200))
         val savedH = prefs.getInt(IslandPrefs.KEY_H, dp(96))
+        val fracX = prefs.getFloat(IslandPrefs.KEY_POS_FRAC_X, -1f)
+        val fracY = prefs.getFloat(IslandPrefs.KEY_POS_FRAC_Y, -1f)
+        val startX: Int
+        val startY: Int
+        if (fracX >= 0f && fracY >= 0f) {
+            val (sw, sh) = screenSize()
+            startX = (fracX * (sw - savedW)).toInt().coerceAtLeast(0)
+            startY = (fracY * (sh - savedH)).toInt().coerceAtLeast(0)
+        } else {
+            startX = prefs.getInt(IslandPrefs.KEY_X, dp(24))
+            startY = prefs.getInt(IslandPrefs.KEY_Y, dp(160))
+        }
         params = WindowManager.LayoutParams(
             savedW, savedH,
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START; x = savedX; y = savedY }
+        ).apply { gravity = Gravity.TOP or Gravity.START; x = startX; y = startY }
 
         val root = FrameLayout(this)
         root.setPadding(dp(10), dp(6), dp(10), dp(6))
@@ -105,6 +139,14 @@ class OverlayService : Service() {
             gravity = Gravity.CENTER
             setPadding(dp(4), dp(2), dp(4), dp(2))
         }
+        artView = View(this).apply { visibility = View.GONE }
+        column.addView(
+            artView,
+            LinearLayout.LayoutParams(dp(64), dp(46)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(3)
+            }
+        )
         clockView = makeTextView()
         textView = makeTextView()
         countdownView = makeTextView()
@@ -114,18 +156,30 @@ class OverlayService : Service() {
         }
         root.addView(column, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
+        capsuleView = makeTextView().apply {
+            visibility = View.GONE
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        root.addView(capsuleView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT).apply { gravity = Gravity.CENTER })
+
         dotView = makeTextView().apply {
             gravity = Gravity.CENTER
-            text = "●"
             visibility = View.GONE
         }
         root.addView(dotView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
+        handleBox = buildHandle()
+        root.addView(
+            handleBox,
+            FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP or Gravity.END)
+        )
+
         overlayView = root
         content = column
-        applyAppearance()
         attachDragAndResize(root)
         windowManager.addView(root, params)
+        applyAppearance()
         syncTicker()
     }
 
@@ -134,45 +188,238 @@ class OverlayService : Service() {
         includeFontPadding = false
         setTextColor(Color.WHITE)
         setLineSpacing(0f, 1.05f)
-        ellipsize = null
+    }
+
+    /** Tiny semi-transparent handle at the top-right corner. Long-press toggles position lock. */
+    private fun buildHandle(): FrameLayout {
+        val box = FrameLayout(this)
+        val dot = View(this)
+        box.addView(dot, FrameLayout.LayoutParams(dp(11), dp(11), Gravity.CENTER))
+        val ink = IslandPrefs.prefs(this).getInt(IslandPrefs.KEY_TEXT, Color.WHITE)
+        styleHandle(dot, IslandPrefs.prefs(this).getBoolean(IslandPrefs.KEY_LOCKED, false), ink)
+        handleDot = dot
+
+        var downX = 0f
+        var downY = 0f
+        var longFired = false
+        var longPress: Runnable? = null
+        val slop = dp(10).toFloat()
+        box.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    longFired = false
+                    box.alpha = 1f
+                    val r = Runnable {
+                        if (!longFired) {
+                            longFired = true
+                            toggleLock(v)
+                        }
+                    }
+                    longPress = r
+                    handler.postDelayed(r, 450L)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (abs(event.rawX - downX) > slop || abs(event.rawY - downY) > slop) {
+                        longPress?.let { handler.removeCallbacks(it) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    longPress?.let { handler.removeCallbacks(it) }
+                    box.alpha = handleRestAlpha()
+                    true
+                }
+                else -> true
+            }
+        }
+        return box
+    }
+
+    private fun handleRestAlpha(): Float =
+        if (IslandPrefs.prefs(this).getBoolean(IslandPrefs.KEY_LOCKED, false)) 0.9f else 0.42f
+
+    private fun styleHandle(dot: View, locked: Boolean, ink: Int) {
+        val r = Color.red(ink)
+        val g = Color.green(ink)
+        val b = Color.blue(ink)
+        dot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            if (locked) {
+                setColor(Color.argb(160, r, g, b))
+                setStroke(dp(1).coerceAtLeast(1), Color.argb(230, r, g, b))
+            } else {
+                setColor(Color.argb(70, 255, 255, 255))
+                setStroke(dp(1).coerceAtLeast(1), Color.argb(145, 255, 255, 255))
+            }
+        }
+    }
+
+    private fun toggleLock(view: View) {
+        val prefs = IslandPrefs.prefs(this)
+        val locked = !prefs.getBoolean(IslandPrefs.KEY_LOCKED, false)
+        prefs.edit().putBoolean(IslandPrefs.KEY_LOCKED, locked).apply()
+        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        Toast.makeText(
+            this,
+            if (locked) "位置已锁定 · 长按小按钮解锁" else "已解锁 · 可以拖动和缩放",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    /** Keeps the window size in step with the selected form (dot / capsule / card). */
+    private fun applyWindowSize(isDot: Boolean, form: String) {
+        val root = overlayView ?: return
+        val prefs = IslandPrefs.prefs(this)
+        val baseW = prefs.getInt(IslandPrefs.KEY_W, dp(200)).coerceAtLeast(dp(120))
+        val baseH = prefs.getInt(IslandPrefs.KEY_H, dp(96)).coerceAtLeast(dp(48))
+        val (w, h) = when {
+            isDot -> dp(60) to dp(60)
+            form == IslandPrefs.FORM_CAPSULE -> baseW to dp(56)
+            form == IslandPrefs.FORM_STICKER -> baseW.coerceAtLeast(dp(132)) to baseH.coerceAtLeast(dp(124))
+            else -> baseW to baseH
+        }
+        if ((params.width != w || params.height != h) && root.isAttachedToWindow) {
+            params.width = w
+            params.height = h
+            windowManager.updateViewLayout(root, params)
+        }
     }
 
     private fun applyAppearance() {
         val root = overlayView ?: return
         val prefs = IslandPrefs.prefs(this)
-        val bg = prefs.getInt(IslandPrefs.KEY_BG, 0xE620272B.toInt())
-        val text = prefs.getInt(IslandPrefs.KEY_TEXT, Color.WHITE)
-        val alpha = prefs.getFloat(IslandPrefs.KEY_ALPHA, 0.90f).coerceIn(0.2f, 1f)
-        val size = prefs.getFloat(IslandPrefs.KEY_TEXT_SIZE, 18f).coerceIn(10f, 36f)
-        val font = prefs.getString(IslandPrefs.KEY_FONT, "sans") ?: "sans"
-        val baseColor = Color.argb((Color.alpha(bg) * alpha).toInt(), Color.red(bg), Color.green(bg), Color.blue(bg))
-        val typeface = when (font) {
-            "serif" -> Typeface.create("serif", Typeface.NORMAL)
-            "mono" -> Typeface.create("monospace", Typeface.NORMAL)
-            else -> Typeface.create("sans-serif", Typeface.NORMAL)
+
+        // Paused: hide without stopping the service, wake up when the pause ends.
+        handler.removeCallbacks(resumeRunnable)
+        val pauseUntil = prefs.getLong(IslandPrefs.KEY_PAUSE_UNTIL, 0L)
+        val nowMs = System.currentTimeMillis()
+        if (pauseUntil > nowMs) {
+            root.visibility = View.INVISIBLE
+            handler.removeCallbacks(ticker)
+            val delayMs = (pauseUntil - nowMs).coerceAtMost(24L * 3600_000L) + 50L
+            handler.postDelayed(resumeRunnable, delayMs)
+            return
         }
-        if (collapsed) {
-            root.setBackgroundColor(Color.argb(230, 25, 35, 38))
+        root.visibility = View.VISIBLE
+
+        val bg = prefs.getInt(IslandPrefs.KEY_BG, 0xFF20272B.toInt())
+        val text = prefs.getInt(IslandPrefs.KEY_TEXT, Color.WHITE)
+        val alpha = prefs.getFloat(IslandPrefs.KEY_ALPHA, 0.90f).coerceIn(0.05f, 1f)
+        val size = prefs.getFloat(IslandPrefs.KEY_TEXT_SIZE, 18f).coerceIn(10f, 40f)
+        val font = prefs.getString(IslandPrefs.KEY_FONT, "sans") ?: "sans"
+        val radius = prefs.getFloat(IslandPrefs.KEY_RADIUS, 18f).coerceIn(0f, 40f)
+        val typeface = IslandFonts.typeface(this, font)
+
+        val form = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
+        val locked = prefs.getBoolean(IslandPrefs.KEY_LOCKED, false)
+        val showHandle = prefs.getBoolean(IslandPrefs.KEY_SHOW_HANDLE, true)
+        val isDot = collapsed || form == IslandPrefs.FORM_DOT
+
+        handleBox?.visibility = if (showHandle) View.VISIBLE else View.GONE
+        handleBox?.alpha = if (locked) 0.9f else 0.42f
+        handleDot?.let { styleHandle(it, locked, text) }
+
+        applyWindowSize(isDot, form)
+
+        if (isDot) {
+            val drawable = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(60).toFloat() / 2f
+                setColor(Color.argb((alpha * 255f).toInt(), Color.red(bg), Color.green(bg), Color.blue(bg)))
+            }
+            root.background = drawable
             content?.visibility = View.GONE
+            capsuleView?.visibility = View.GONE
             dotView?.visibility = View.VISIBLE
             dotView?.apply {
                 setTextColor(text)
-                textSize = size
+                textSize = size.coerceAtMost(15f)
                 this.typeface = typeface
+                this.text = DisplayFormat.dotText(prefs)
             }
             return
         }
-        root.setBackgroundColor(baseColor)
+
         dotView?.visibility = View.GONE
-        content?.visibility = View.VISIBLE
+        val picture = prefs.getString(IslandPrefs.KEY_PICTURE, IslandPrefs.PICTURE_NONE) ?: IslandPrefs.PICTURE_NONE
+        val pattern = prefs.getInt(IslandPrefs.KEY_PATTERN, 0)
+        val scrim = prefs.getFloat(IslandPrefs.KEY_SCRIM, 0.35f)
+        val growthPhoto = ensurePhoto(prefs, picture)
+        val stage = Growth.stageForDays(TaskStore.bestCurrentStreak(TaskStore.load(prefs)))
+        val density = resources.displayMetrics.density
+
+        when (form) {
+            IslandPrefs.FORM_CAPSULE -> {
+                root.background = IslandBackgroundDrawable(
+                    bgColor = bg, bgAlpha = alpha, cornerPx = dp(100).toFloat(),
+                    mode = picture, pattern = pattern, stage = stage, photo = growthPhoto,
+                    scrim = scrim, ink = text, density = density
+                )
+                content?.visibility = View.GONE
+                capsuleView?.visibility = View.VISIBLE
+                capsuleView?.apply {
+                    setTextColor(text)
+                    textSize = size.coerceAtMost(22f)
+                    this.typeface = typeface
+                    val padEnd = if (picture == IslandPrefs.PICTURE_GROWTH) dp(56) else dp(14)
+                    setPadding(dp(14), 0, padEnd, 0)
+                    this.text = DisplayFormat.capsuleText(prefs)
+                }
+            }
+            IslandPrefs.FORM_STICKER -> {
+                // Sticker: plain card behind, artwork lives in its own tile above the text.
+                root.background = IslandBackgroundDrawable(
+                    bgColor = bg, bgAlpha = alpha, cornerPx = dpF(radius),
+                    mode = IslandPrefs.PICTURE_NONE, pattern = pattern, stage = stage,
+                    photo = null, scrim = 0f, ink = text, density = density
+                )
+                content?.visibility = View.VISIBLE
+                capsuleView?.visibility = View.GONE
+                artView?.visibility = View.VISIBLE
+                val artMode = if (picture == IslandPrefs.PICTURE_NONE) IslandPrefs.PICTURE_GROWTH else picture
+                artView?.background = IslandArtDrawable(
+                    bgColor = bg, bgAlpha = alpha, mode = artMode, pattern = pattern,
+                    stage = stage, photo = growthPhoto, ink = text, density = density
+                )
+                styleTextViews(text, size.coerceAtMost(28f) * 0.92f, typeface)
+                applyContent()
+            }
+            else -> {
+                root.background = IslandBackgroundDrawable(
+                    bgColor = bg, bgAlpha = alpha, cornerPx = dpF(radius),
+                    mode = picture, pattern = pattern, stage = stage, photo = growthPhoto,
+                    scrim = scrim, ink = text, density = density
+                )
+                content?.visibility = View.VISIBLE
+                capsuleView?.visibility = View.GONE
+                artView?.visibility = View.GONE
+                styleTextViews(text, size, typeface)
+                applyContent()
+            }
+        }
+    }
+
+    private fun styleTextViews(color: Int, size: Float, typeface: android.graphics.Typeface) {
         listOf(clockView, textView, countdownView, checkinView).forEach { tv ->
             tv?.apply {
-                setTextColor(text)
+                setTextColor(color)
                 textSize = size
                 this.typeface = typeface
             }
         }
-        applyContent()
+    }
+
+    private fun ensurePhoto(prefs: SharedPreferences, picture: String): Bitmap? {
+        if (picture != IslandPrefs.PICTURE_PHOTO) return null
+        val path = prefs.getString(IslandPrefs.KEY_PHOTO_PATH, "") ?: ""
+        if (path != cachedPhotoPath) {
+            cachedPhotoPath = path
+            cachedPhoto = PhotoStore.load(path, 720)
+        }
+        return cachedPhoto
     }
 
     /** Visibility and static text of each module, driven by the switches in the app. */
@@ -186,11 +433,8 @@ class OverlayService : Service() {
         val countdownTarget = prefs.getLong(IslandPrefs.KEY_COUNTDOWN_TARGET, 0L)
 
         val hasCustom = showText && customText.isNotEmpty()
-        val hasClock = showClock
-        val hasCountdown = showCountdown
-        val hasCheckin = showCheckin
 
-        clockView?.visibility = if (hasClock) View.VISIBLE else View.GONE
+        clockView?.visibility = if (showClock) View.VISIBLE else View.GONE
         textView?.apply {
             if (hasCustom) {
                 visibility = View.VISIBLE
@@ -200,7 +444,7 @@ class OverlayService : Service() {
             }
         }
         countdownView?.apply {
-            if (hasCountdown) {
+            if (showCountdown) {
                 visibility = View.VISIBLE
                 text = DisplayFormat.countdownText(countdownTarget)
             } else {
@@ -208,7 +452,7 @@ class OverlayService : Service() {
             }
         }
         checkinView?.apply {
-            if (hasCheckin) {
+            if (showCheckin) {
                 visibility = View.VISIBLE
                 text = DisplayFormat.checkinText(prefs)
             } else {
@@ -217,39 +461,79 @@ class OverlayService : Service() {
         }
 
         // Nothing selected yet: show the app name so the floating window never looks empty.
-        if (!hasClock && !hasCustom && !hasCountdown && !hasCheckin) {
+        if (!showClock && !hasCustom && !showCountdown && !showCheckin) {
             textView?.apply {
                 visibility = View.VISIBLE
                 text = "自律岛"
             }
         }
+        capsuleView?.text = DisplayFormat.capsuleText(prefs)
         refreshDynamicText()
     }
 
-    /** Text that changes with time: clock and countdown. */
+    /** Text that changes with time: clock, countdown and the single-value forms. */
     private fun refreshDynamicText() {
-        if (collapsed) return
         val prefs = IslandPrefs.prefs(this)
+        val now = System.currentTimeMillis()
+        val form = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
+        if (collapsed || form == IslandPrefs.FORM_DOT) {
+            dotView?.text = DisplayFormat.dotText(prefs, now)
+            return
+        }
+        if (form == IslandPrefs.FORM_CAPSULE) {
+            capsuleView?.text = DisplayFormat.capsuleText(prefs, now)
+            return
+        }
         val showClock = prefs.getBoolean(IslandPrefs.KEY_SHOW_CLOCK, true)
         val showCountdown = prefs.getBoolean(IslandPrefs.KEY_SHOW_COUNTDOWN, false)
         val target = prefs.getLong(IslandPrefs.KEY_COUNTDOWN_TARGET, 0L)
         if (showClock) {
-            clockView?.text = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            clockView?.text = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now))
         }
         if (showCountdown) {
-            countdownView?.text = DisplayFormat.countdownText(target)
+            countdownView?.text = DisplayFormat.countdownText(target, now)
         }
     }
 
     /** Only keep a 1-second timer when a live module is actually visible. */
     private fun syncTicker() {
         handler.removeCallbacks(ticker)
-        if (collapsed) return
         val prefs = IslandPrefs.prefs(this)
+        if (prefs.getLong(IslandPrefs.KEY_PAUSE_UNTIL, 0L) > System.currentTimeMillis()) return
         val needsTick = prefs.getBoolean(IslandPrefs.KEY_SHOW_CLOCK, true) ||
             prefs.getBoolean(IslandPrefs.KEY_SHOW_COUNTDOWN, false)
         refreshDynamicText()
         if (needsTick) handler.postDelayed(ticker, 1000L)
+    }
+
+    /**
+     * The in-app stage drags the preview and saves a 0..1 fraction of the free screen area.
+     * Convert that fraction back to real pixels so the phone window jumps to the same spot.
+     */
+    private fun applyPositionFromFrac() {
+        val root = overlayView ?: return
+        val prefs = IslandPrefs.prefs(this)
+        val fx = prefs.getFloat(IslandPrefs.KEY_POS_FRAC_X, -1f)
+        val fy = prefs.getFloat(IslandPrefs.KEY_POS_FRAC_Y, -1f)
+        if (fx < 0f || fy < 0f) return
+        val (sw, sh) = screenSize()
+        val nx = (fx * (sw - params.width)).toInt().coerceAtLeast(0)
+        val ny = (fy * (sh - params.height)).toInt().coerceAtLeast(0)
+        if (nx != params.x || ny != params.y) {
+            params.x = nx
+            params.y = ny
+            windowManager.updateViewLayout(root, params)
+        }
+    }
+
+    private fun screenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
     }
 
     private fun attachDragAndResize(view: View) {
@@ -264,22 +548,31 @@ class OverlayService : Service() {
         var resizing = false
         var moved = false
         view.setOnTouchListener { v, event ->
+            val prefs = IslandPrefs.prefs(this)
+            if (prefs.getBoolean(IslandPrefs.KEY_LOCKED, false)) return@setOnTouchListener true
+            val form = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
+            val isDot = collapsed || form == IslandPrefs.FORM_DOT
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialX = params.x; initialY = params.y
-                    initialWidth = params.width; initialHeight = params.height
-                    initialTouchX = event.rawX; initialTouchY = event.rawY
-                    downAt = System.currentTimeMillis(); moved = false
-                    resizing = !collapsed && event.x >= v.width - dp(30) && event.y >= v.height - dp(30)
+                    initialX = params.x
+                    initialY = params.y
+                    initialWidth = params.width
+                    initialHeight = params.height
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    downAt = System.currentTimeMillis()
+                    moved = false
+                    resizing = !isDot && form != IslandPrefs.FORM_CAPSULE &&
+                        event.x >= v.width - dp(30) && event.y >= v.height - dp(30)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
-                    if (kotlin.math.abs(dx) > dp(3) || kotlin.math.abs(dy) > dp(3)) moved = true
+                    if (abs(dx) > dp(3) || abs(dy) > dp(3)) moved = true
                     if (resizing) {
                         params.width = (initialWidth + dx).coerceIn(dp(120), dp(360))
-                        params.height = (initialHeight + dy).coerceIn(dp(48), dp(200))
+                        params.height = (initialHeight + dy).coerceIn(dp(48), dp(220))
                     } else {
                         params.x = initialX + dx
                         params.y = initialY + dy
@@ -289,7 +582,9 @@ class OverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val now = System.currentTimeMillis()
-                    if (!moved && !resizing && now - downAt < 280L && now - lastTapAt < 380L) {
+                    val doubleTap = !moved && !resizing && now - downAt < 280L && now - lastTapAt < 380L &&
+                        !isDot && form != IslandPrefs.FORM_DOT
+                    if (doubleTap) {
                         toggleCollapsed()
                         lastTapAt = 0L
                     } else {
@@ -304,27 +599,26 @@ class OverlayService : Service() {
     }
 
     private fun toggleCollapsed() {
-        val root = overlayView ?: return
+        val prefs = IslandPrefs.prefs(this)
+        if (prefs.getBoolean(IslandPrefs.KEY_LOCKED, false)) return
+        val form = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
+        if (form == IslandPrefs.FORM_DOT) return
         collapsed = !collapsed
-        if (collapsed) {
-            handler.removeCallbacks(ticker)
-            params.width = dp(54); params.height = dp(54)
-        } else {
-            val prefs = IslandPrefs.prefs(this)
-            params.width = prefs.getInt(IslandPrefs.KEY_W, dp(200)).coerceAtLeast(dp(120))
-            params.height = prefs.getInt(IslandPrefs.KEY_H, dp(96)).coerceAtLeast(dp(48))
-        }
         applyAppearance()
         syncTicker()
-        windowManager.updateViewLayout(root, params)
-        persistWindowState()
     }
 
     private fun persistWindowState() {
-        if (collapsed) return
-        IslandPrefs.prefs(this).edit()
+        val prefs = IslandPrefs.prefs(this)
+        val form = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
+        // Manual drag wins over the fraction saved from the in-app stage.
+        val editor = prefs.edit()
             .putInt(IslandPrefs.KEY_X, params.x).putInt(IslandPrefs.KEY_Y, params.y)
-            .putInt(IslandPrefs.KEY_W, params.width).putInt(IslandPrefs.KEY_H, params.height).apply()
+            .putFloat(IslandPrefs.KEY_POS_FRAC_X, -1f).putFloat(IslandPrefs.KEY_POS_FRAC_Y, -1f)
+        if (!collapsed && form != IslandPrefs.FORM_DOT && form != IslandPrefs.FORM_CAPSULE) {
+            editor.putInt(IslandPrefs.KEY_W, params.width).putInt(IslandPrefs.KEY_H, params.height)
+        }
+        editor.apply()
     }
 
     private fun buildNotification(): Notification = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -343,20 +637,29 @@ class OverlayService : Service() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private fun dpF(value: Float): Float = value * resources.displayMetrics.density
+
     override fun onDestroy() {
         OverlayState.running = false
         handler.removeCallbacks(ticker)
+        handler.removeCallbacks(resumeRunnable)
         if (::settingsListener.isInitialized) {
             IslandPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(settingsListener)
         }
         overlayView?.let { if (it.isAttachedToWindow) windowManager.removeView(it) }
         overlayView = null
         content = null
+        artView = null
+        capsuleView = null
         clockView = null
         textView = null
         countdownView = null
         checkinView = null
         dotView = null
+        handleBox = null
+        handleDot = null
+        cachedPhoto = null
+        cachedPhotoPath = null
         super.onDestroy()
     }
 
