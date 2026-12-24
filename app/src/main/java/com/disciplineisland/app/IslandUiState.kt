@@ -271,4 +271,16 @@ class IslandUiState(val prefs: SharedPreferences) {
             TaskStore.save(prefs, tasks)
         }
     }
+
+    fun setTaskRedMode(index: Int, mode: String) {
+        val t = tasks.getOrNull(index) ?: return
+        tasks[index] = TaskStore.setRedMode(t, mode)
+        TaskStore.save(prefs, tasks)
+    }
+
+    fun toggleTaskRedDate(index: Int, day: String) {
+        val t = tasks.getOrNull(index) ?: return
+        tasks[index] = TaskStore.toggleRedDate(t, day)
+        TaskStore.save(prefs, tasks)
+    }
 }

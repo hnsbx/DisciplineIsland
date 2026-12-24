@@ -6,12 +6,13 @@ import copy
 import datetime as dt
 import json
 import os
+import time
 import uuid
 
 from PySide6.QtCore import QObject, Signal
 
 APP_NAME = "DisciplineIsland"
-APP_VERSION = "0.5.0-win"
+APP_VERSION = "0.6.0-win"
 
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
 STATE_PATH = os.path.join(APP_DIR, "state.json")
@@ -41,6 +42,7 @@ DEFAULTS = {
     "y": None,
     "w": 264,
     "h": 136,
+    "form_sizes": {},        # 每种形态各自记住的 [宽, 高]
     # 图画
     "picture": "none",       # none / pattern / photo / growth
     "pattern": "diagonal",   # diagonal / dots / grid / paper / stars
@@ -52,6 +54,18 @@ DEFAULTS = {
     "overlay_visible": True,
     # 任务
     "tasks": [],
+    # 时钟页：大屏时钟 + 待办倒计时
+    "clock_bg": "#0D1613",
+    "clock_photo": "",
+    "clock_show_seconds": True,
+    "clock_show_date": True,
+    "todos": [],
+    "cd_id": "",
+    "cd_name": "",
+    "cd_total": 0,
+    "cd_end_at": 0,
+    "cd_left": 0,
+    "cd_running": False,
 }
 
 FORMS = [("card", "卡片"), ("capsule", "胶囊"), ("sticker", "贴纸"), ("dot", "圆点")]
@@ -60,7 +74,13 @@ PICTURES = [("none", "无图画"), ("pattern", "内置纹样"), ("photo", "相�
 
 # 悬浮窗形态对应的默认尺寸（逻辑像素）
 FORM_SIZES = {"card": (264, 136), "capsule": (320, 60), "sticker": (220, 232), "dot": (64, 64)}
-FORM_MINS = {"card": (150, 76), "capsule": (150, 48), "sticker": (150, 150), "dot": (64, 64)}
+FORM_MINS = {"card": (150, 76), "capsule": (150, 44), "sticker": (150, 150), "dot": (40, 40)}
+FORM_MAXES = {"card": (480, 300), "capsule": (480, 160), "sticker": (480, 320), "dot": (120, 120)}
+RED_MODES = ("off", "manual", "auto")
+CLOCK_BG_PRESETS = [
+    "#0D1613", "#101214", "#1A2330", "#1E2A25", "#2A1F2E",
+    "#2C2418", "#0F2A2A", "#12161A", "#F2F5F2", "#FAF6EC",
+]
 
 # 6 套皮肤预设
 SKINS = [
@@ -130,6 +150,17 @@ class Store(QObject):
             self.data["pattern"] = "diagonal"
         if not isinstance(self.data["tasks"], list):
             self.data["tasks"] = []
+        for t in self.data["tasks"]:
+            if not isinstance(t, dict):
+                continue
+            if t.get("red_mode") not in RED_MODES:
+                t["red_mode"] = "off"
+            if not isinstance(t.get("red_dates"), list):
+                t["red_dates"] = []
+        if not isinstance(self.data.get("form_sizes"), dict):
+            self.data["form_sizes"] = {}
+        if not isinstance(self.data.get("todos"), list):
+            self.data["todos"] = []
         try:
             self.data["opacity"] = max(0.2, min(1.0, float(self.data["opacity"])))
             self.data["scrim"] = max(0.0, min(0.85, float(self.data["scrim"])))
@@ -163,11 +194,30 @@ class Store(QObject):
         self.update(bg=skin["bg"], text_color=skin["text"], opacity=skin["opacity"],
                     font=skin["font"], radius=skin["radius"])
 
+    def clamp_size(self, form: str, w, h) -> tuple[int, int]:
+        mn = FORM_MINS.get(form, (150, 76))
+        mx = FORM_MAXES.get(form, (480, 300))
+        try:
+            w, h = int(w), int(h)
+        except Exception:
+            w, h = FORM_SIZES.get(form, (264, 136))
+        if form == "dot":
+            d = max(mn[0], min(mx[0], max(w, h)))
+            return d, d
+        return max(mn[0], min(mx[0], w)), max(mn[1], min(mx[1], h))
+
     def set_form(self, form: str):
         if form == self.data["form"]:
             return
-        w, h = FORM_SIZES.get(form, (264, 136))
-        self.update(form=form, collapsed=False, w=w, h=h)
+        cur = self.data.get("form", "card")
+        sizes = dict(self.data.get("form_sizes") or {})
+        try:
+            sizes[cur] = [int(self.data.get("w") or FORM_SIZES[cur][0]),
+                          int(self.data.get("h") or FORM_SIZES[cur][1])]
+        except Exception:
+            pass
+        nw, nh = self.clamp_size(form, *sizes.get(form, FORM_SIZES.get(form, (264, 136))))
+        self.update(form=form, collapsed=False, w=nw, h=nh, form_sizes=sizes)
 
     # ---------- tasks ----------
     def task_by_id(self, tid: str) -> dict | None:
@@ -184,6 +234,8 @@ class Store(QObject):
             "freq": "weekly" if freq == "weekly" else "daily",
             "per_week": max(1, min(7, int(per_week))),
             "dates": [],
+            "red_mode": "off",
+            "red_dates": [],
         }
         self.data["tasks"].append(task)
         self.save()
@@ -230,6 +282,125 @@ class Store(QObject):
         t["dates"] = sorted(dates)
         self.save()
         self.changed.emit()
+
+    # ---------- missed-day red marking (per task, never touches all-tasks heatmap) ----------
+    def set_red_mode(self, tid: str, mode: str):
+        t = self.task_by_id(tid)
+        if not t:
+            return
+        t["red_mode"] = mode if mode in RED_MODES else "off"
+        if not isinstance(t.get("red_dates"), list):
+            t["red_dates"] = []
+        self.save()
+        self.changed.emit()
+
+    def toggle_red_date(self, tid: str, day: str):
+        """Manual mode: tap a past, unchecked day to toggle its red mark."""
+        t = self.task_by_id(tid)
+        if not t:
+            return
+        d = parse_day(day)
+        if d is None or day >= today_str():
+            return
+        if day in set(t.get("dates", [])):
+            return
+        reds = set(t.get("red_dates", []))
+        if day in reds:
+            reds.discard(day)
+        else:
+            reds.add(day)
+        t["red_dates"] = sorted(reds)
+        self.save()
+        self.changed.emit()
+
+    def red_days_for(self, task: dict, year: int, month0: int) -> set[str]:
+        """Days painted red on THIS task's heatmap for the month."""
+        mode = task.get("red_mode", "off")
+        if mode == "off":
+            return set()
+        today = dt.date.today()
+        today_s = today.isoformat()
+        prefix = f"{year:04d}-{month0 + 1:02d}-"
+        checked = set(task.get("dates", []))
+        n_days = calendar.monthrange(year, month0 + 1)[1]
+        month_days = [f"{prefix}{d:02d}" for d in range(1, n_days + 1)]
+        if mode == "manual":
+            return {d for d in task.get("red_dates", [])
+                    if d.startswith(prefix) and d < today_s and d not in checked}
+        if mode == "auto":
+            if task.get("freq") == "weekly":
+                out: set[str] = set()
+                per = max(1, int(task.get("per_week", 3) or 3))
+                first = dt.date(year, month0 + 1, 1)
+                mon = first - dt.timedelta(days=first.weekday())
+                last = dt.date(year, month0 + 1, n_days)
+                while mon <= last:
+                    sun = mon + dt.timedelta(days=6)
+                    if sun < today:
+                        cnt = sum(1 for dd in checked if mon.isoformat() <= dd <= sun.isoformat())
+                        if cnt < per:
+                            for i in range(7):
+                                k = (mon + dt.timedelta(days=i)).isoformat()
+                                if k.startswith(prefix) and k < today_s and k not in checked:
+                                    out.add(k)
+                    mon += dt.timedelta(days=7)
+                return out
+            return {d for d in month_days if d < today_s and d not in checked}
+        return set()
+
+    # ---------- todos & countdown (clock tab) ----------
+    def add_todo(self, name: str, mode: str = "duration", duration_sec: int = 1500, deadline_at: int = 0) -> dict:
+        todo = {
+            "id": uuid.uuid4().hex[:12],
+            "name": (name or "").strip() or "待办",
+            "mode": "deadline" if mode == "deadline" else "duration",
+            "duration_sec": max(1, min(24 * 3600, int(duration_sec or 1))),
+            "deadline_at": int(deadline_at or 0),
+        }
+        todos = list(self.data.get("todos") or [])
+        todos.append(todo)
+        self.update(todos=todos)
+        return todo
+
+    def delete_todo(self, tid: str):
+        self.update(todos=[t for t in (self.data.get("todos") or []) if t.get("id") != tid])
+
+    def cd_start(self, todo: dict) -> tuple[bool, str]:
+        if self.data.get("cd_id"):
+            return False, "已有一个倒计时在跑，先结束它再开始新的"
+        now_ms = int(time.time() * 1000)
+        if todo.get("mode") == "deadline":
+            total_ms = int(todo.get("deadline_at") or 0) * 1000 - now_ms
+            if total_ms <= 0:
+                return False, "这个待办的截止时刻已经过了"
+        else:
+            total_ms = int(todo.get("duration_sec") or 0) * 1000
+            if total_ms <= 0:
+                return False, "请设置大于 0 的时长"
+        self.update(cd_id=todo["id"], cd_name=todo.get("name", "待办"), cd_total=total_ms,
+                    cd_end_at=now_ms + total_ms, cd_left=total_ms, cd_running=True)
+        return True, ""
+
+    def cd_pause(self):
+        if not self.data.get("cd_running"):
+            return
+        left = max(0, int(self.data.get("cd_end_at", 0)) - int(time.time() * 1000))
+        self.update(cd_running=False, cd_left=left)
+
+    def cd_resume(self):
+        if self.data.get("cd_running") or not self.data.get("cd_id"):
+            return
+        left = int(self.data.get("cd_left", 0))
+        if left <= 0:
+            self.cd_clear()
+            return
+        self.update(cd_running=True, cd_end_at=int(time.time() * 1000) + left)
+
+    def cd_stop(self):
+        self.cd_clear()
+
+    def cd_clear(self):
+        self.update(cd_id="", cd_name="", cd_total=0, cd_end_at=0, cd_left=0, cd_running=False)
 
     # ---------- statistics ----------
     @staticmethod

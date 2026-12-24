@@ -55,15 +55,16 @@ class OverlayWindow(QWidget):
 
     def _target_size(self) -> tuple[int, int]:
         d = self.store.data
-        if d.get("form") == "dot" or d.get("collapsed"):
+        form = d.get("form", "card")
+        # A folded non-dot form shows as the temporary 60-ish dot; its form is resizable on its own.
+        if d.get("collapsed") and form != "dot":
             return FORM_SIZES["dot"]
-        cw, ch = FORM_SIZES.get(d.get("form", "card"), (264, 136))
         try:
-            w = max(int(d.get("w") or cw), 60)
-            h = max(int(d.get("h") or ch), 40)
+            w = int(d.get("w") or FORM_SIZES.get(form, (264, 136))[0])
+            h = int(d.get("h") or FORM_SIZES.get(form, (264, 136))[1])
         except Exception:
-            w, h = cw, ch
-        return w, h
+            w, h = FORM_SIZES.get(form, (264, 136))
+        return self.store.clamp_size(form, w, h)
 
     def _restore_geometry(self):
         d = self.store.data
@@ -89,10 +90,14 @@ class OverlayWindow(QWidget):
 
     def _save_position(self):
         d = self.store.data
-        if self._is_dot():
+        form = d.get("form", "card")
+        if d.get("collapsed") and form != "dot":
             self.store.update(x=self.x(), y=self.y())
-        else:
-            self.store.update(x=self.x(), y=self.y(), w=self.width(), h=self.height())
+            return
+        w, h = self.store.clamp_size(form, self.width(), self.height())
+        sizes = dict(d.get("form_sizes") or {})
+        sizes[form] = [w, h]
+        self.store.update(x=self.x(), y=self.y(), w=w, h=h, form_sizes=sizes)
 
     def _on_store_changed(self):
         w, h = self._target_size()
@@ -175,7 +180,10 @@ class OverlayWindow(QWidget):
         return dx * dx + dy * dy <= HANDLE_HIT * HANDLE_HIT
 
     def _hit_grip(self, pos: QPointF) -> bool:
-        return pos.x() >= self.width() - GRIP and pos.y() >= self.height() - GRIP
+        grip = GRIP
+        if self.store.data.get("form") == "dot":
+            grip = max(16.0, min(GRIP, self.width() * 0.42))
+        return pos.x() >= self.width() - grip and pos.y() >= self.height() - grip
 
     def _toggle_lock(self):
         if not self._handle_down:
@@ -217,8 +225,9 @@ class OverlayWindow(QWidget):
                 return
             if self.store.data.get("locked"):
                 return
-            if self._is_dot():
-                # 折叠圆点：只能拖动
+            d = self.store.data
+            if d.get("collapsed") and d.get("form") != "dot":
+                # 折叠出来的临时圆点：只能拖动；四种形态本身（含圆点）都可以拖右下角改大小
                 self._drag = ("move", e.globalPosition().toPoint() - self.frameGeometry().topLeft())
                 return
             if self._hit_grip(pos):
@@ -237,10 +246,15 @@ class OverlayWindow(QWidget):
             else:
                 _, start_pt, geom = self._drag
                 form = self.store.data.get("form", "card")
-                min_w, min_h = FORM_MINS.get(form, (150, 76))
-                nw = max(min_w, geom.width() + (gp.x() - start_pt.x()))
-                nh = max(min_h, geom.height() + (gp.y() - start_pt.y()))
-                self.setGeometry(geom.x(), geom.y(), nw, nh)
+                dx = gp.x() - start_pt.x()
+                dy = gp.y() - start_pt.y()
+                if form == "dot":
+                    # 圆点等比缩放，保持正圆（直径 40–120）
+                    d = max(40, min(120, geom.width() + max(dx, dy)))
+                    self.setGeometry(geom.x(), geom.y(), d, d)
+                else:
+                    nw, nh = self.store.clamp_size(form, geom.width() + dx, geom.height() + dy)
+                    self.setGeometry(geom.x(), geom.y(), nw, nh)
             return
         # hover 光标
         pos = e.position()
@@ -253,7 +267,9 @@ class OverlayWindow(QWidget):
             if self._hover_handle:
                 self._hover_handle = False
                 self.update()
-            if not self.store.data.get("locked") and not self._is_dot() and self._hit_grip(pos):
+            d = self.store.data
+            folded = bool(d.get("collapsed")) and d.get("form") != "dot"
+            if not d.get("locked") and not folded and self._hit_grip(pos):
                 self.setCursor(Qt.SizeFDiagCursor)
             else:
                 self.setCursor(Qt.ArrowCursor)

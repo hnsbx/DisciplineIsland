@@ -70,6 +70,25 @@ object IslandPrefs {
     const val KEY_QUOTE_INDEX = "quote_index"
     const val KEY_QUOTE_DAY = "quote_day"
 
+    // Per-form overlay sizes (width / height in px, key suffix = form id)
+    fun formWidthKey(form: String): String = "overlay_w_$form"
+    fun formHeightKey(form: String): String = "overlay_h_$form"
+
+    // Clock tab (big clock + todo countdown)
+    const val KEY_CLOCK_BG = "clock_bg"
+    const val KEY_CLOCK_PHOTO = "clock_photo_path"
+    const val KEY_CLOCK_SHOW_SECONDS = "clock_show_seconds"
+    const val KEY_CLOCK_SHOW_DATE = "clock_show_date"
+    const val KEY_CLOCK_KEEP_ON = "clock_keep_on"
+    const val KEY_TODOS = "clock_todos"
+    const val KEY_CD_ID = "cd_todo_id"
+    const val KEY_CD_NAME = "cd_todo_name"
+    const val KEY_CD_TOTAL = "cd_total_ms"
+    const val KEY_CD_END_AT = "cd_end_at"
+    const val KEY_CD_LEFT = "cd_paused_left_ms"
+    const val KEY_CD_RUNNING = "cd_running"
+    const val DEFAULT_CLOCK_BG = 0xFF0D1613.toInt()
+
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 }
@@ -104,11 +123,19 @@ data class TaskItem(
     val dates: List<String>,
     /** "daily" or "weekly" */
     val freq: String = "daily",
-    val weeklyTarget: Int = 3
+    val weeklyTarget: Int = 3,
+    /** Missed-day red marking: "off" / "manual" (自己标红) / "auto" (自然日结束自动标红) */
+    val redMode: String = TaskStore.RED_OFF,
+    /** Dates the user manually marked red in manual mode (only for this task's heatmap). */
+    val redDates: List<String> = emptyList()
 )
 
 object TaskStore {
     private const val KEY_TASKS = "checkin_tasks"
+
+    const val RED_OFF = "off"
+    const val RED_MANUAL = "manual"
+    const val RED_AUTO = "auto"
 
     private fun dayFormat() = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
@@ -126,12 +153,19 @@ object TaskStore {
                 obj.optJSONArray("dates")?.let { d ->
                     for (j in 0 until d.length()) dates.add(d.getString(j))
                 }
+                val redDates = mutableListOf<String>()
+                obj.optJSONArray("redDates")?.let { d ->
+                    for (j in 0 until d.length()) redDates.add(d.getString(j))
+                }
+                val mode = obj.optString("redMode", RED_OFF)
                 TaskItem(
                     obj.optString("id"),
                     obj.optString("name"),
                     dates,
                     obj.optString("freq", "daily").ifEmpty { "daily" },
-                    obj.optInt("weeklyTarget", 3).coerceIn(1, 7)
+                    obj.optInt("weeklyTarget", 3).coerceIn(1, 7),
+                    if (mode == RED_MANUAL || mode == RED_AUTO) mode else RED_OFF,
+                    redDates.sorted()
                 )
             }
         } catch (e: Exception) {
@@ -148,9 +182,76 @@ object TaskStore {
             o.put("dates", JSONArray(t.dates))
             o.put("freq", t.freq)
             o.put("weeklyTarget", t.weeklyTarget)
+            o.put("redMode", t.redMode)
+            o.put("redDates", JSONArray(t.redDates))
             arr.put(o)
         }
         prefs.edit().putString(KEY_TASKS, arr.toString()).apply()
+    }
+
+    fun setRedMode(t: TaskItem, mode: String): TaskItem =
+        t.copy(redMode = if (mode == RED_MANUAL || mode == RED_AUTO) mode else RED_OFF)
+
+    /** Manual mode: tap a past, unchecked day to toggle its red mark. Today / future days are ignored. */
+    fun toggleRedDate(t: TaskItem, day: String): TaskItem {
+        if (day >= today()) return t
+        if (day in t.dates) return t
+        val next = if (day in t.redDates) t.redDates - day else t.redDates + day
+        return t.copy(redDates = next.sorted())
+    }
+
+    private fun daysOfMonth(year: Int, month0: Int): List<String> {
+        val cal = Calendar.getInstance().apply { set(year, month0, 1) }
+        val n = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+        val prefix = monthPrefix(year, month0)
+        return (1..n).map { prefix + String.format(Locale.US, "%02d", it) }
+    }
+
+    /**
+     * Days that should be painted red on THIS task's heatmap for the given month.
+     * Manual: user-toggled missed days. Auto: past days without check-in (daily), or
+     * un-checked days of natural weeks (Mon–Sun) that ended below the weekly target (weekly).
+     * Never includes checked days, and never touches the all-tasks heatmap.
+     */
+    fun redDays(t: TaskItem, year: Int, month0: Int, todayKey: String = today()): Set<String> {
+        val checked = t.dates.toSet()
+        val days = daysOfMonth(year, month0)
+        val prefix = monthPrefix(year, month0)
+        return when (t.redMode) {
+            RED_MANUAL -> t.redDates.filter { it.startsWith(prefix) && it < todayKey && it !in checked }.toSet()
+            RED_AUTO -> {
+                if (t.freq == "weekly") {
+                    val out = mutableSetOf<String>()
+                    val first = Calendar.getInstance().apply { set(year, month0, 1) }
+                    val offset = (first.get(Calendar.DAY_OF_WEEK) + 5) % 7
+                    first.add(Calendar.DAY_OF_YEAR, -offset)
+                    val lastKey = days.lastOrNull() ?: return emptySet()
+                    val fmt = dayFormat()
+                    val cal = first.clone() as Calendar
+                    while (true) {
+                        val mondayKey = fmt.format(cal.time)
+                        if (mondayKey > lastKey) break
+                        val endCal = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 6) }
+                        val sundayKey = fmt.format(endCal.time)
+                        // Natural week fully ended before today and target not met -> red its unchecked days.
+                        if (sundayKey < todayKey &&
+                            t.dates.count { it in mondayKey..sundayKey } < t.weeklyTarget
+                        ) {
+                            for (i in 0..6) {
+                                val c = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, i) }
+                                val k = fmt.format(c.time)
+                                if (k.startsWith(prefix) && k < todayKey && k !in checked) out.add(k)
+                            }
+                        }
+                        cal.add(Calendar.DAY_OF_YEAR, 7)
+                    }
+                    out
+                } else {
+                    days.filter { it < todayKey && it !in checked }.toSet()
+                }
+            }
+            else -> emptySet()
+        }
     }
 
     /** Consecutive checked days ending today (or yesterday when today is not checked yet). */

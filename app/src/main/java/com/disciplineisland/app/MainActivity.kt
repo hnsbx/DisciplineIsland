@@ -109,6 +109,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -124,21 +125,23 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 // Colours are derived from the user-chosen app background (see AppPalette.kt).
-private val PageBg: Color get() = IslandPalette.colors.pageBg
-private val CardBg: Color get() = IslandPalette.colors.cardBg
-private val FieldBg: Color get() = IslandPalette.colors.fieldBg
-private val Accent: Color get() = IslandPalette.colors.accent
-private val AccentDark: Color get() = IslandPalette.colors.accentContainer
-private val MutedText: Color get() = IslandPalette.colors.muted
-private val SubtleText: Color get() = IslandPalette.colors.subtle
-private val OnBg: Color get() = IslandPalette.colors.onBg
-private val OutlineHard: Color get() = IslandPalette.colors.outline
-private val OutlineSoft: Color get() = IslandPalette.colors.outlineSoft
-private val StageBg: Color get() = IslandPalette.colors.stageBg
-private val StageTile: Color get() = IslandPalette.colors.stageTile
-private val StageHint: Color get() = IslandPalette.colors.stageHint
-private val FutureCell: Color get() = IslandPalette.colors.futureCell
-private val UncheckedTrack: Color get() = IslandPalette.colors.uncheckedTrack
+internal val PageBg: Color get() = IslandPalette.colors.pageBg
+internal val CardBg: Color get() = IslandPalette.colors.cardBg
+internal val FieldBg: Color get() = IslandPalette.colors.fieldBg
+internal val Accent: Color get() = IslandPalette.colors.accent
+internal val AccentDark: Color get() = IslandPalette.colors.accentContainer
+internal val MutedText: Color get() = IslandPalette.colors.muted
+internal val SubtleText: Color get() = IslandPalette.colors.subtle
+internal val OnBg: Color get() = IslandPalette.colors.onBg
+internal val OutlineHard: Color get() = IslandPalette.colors.outline
+internal val OutlineSoft: Color get() = IslandPalette.colors.outlineSoft
+internal val StageBg: Color get() = IslandPalette.colors.stageBg
+internal val StageTile: Color get() = IslandPalette.colors.stageTile
+internal val StageHint: Color get() = IslandPalette.colors.stageHint
+internal val FutureCell: Color get() = IslandPalette.colors.futureCell
+internal val UncheckedTrack: Color get() = IslandPalette.colors.uncheckedTrack
+internal val Red = Color(0xFFD64545)
+internal val RedSoft = Color(0xFFFBE6E6)
 
 private val AppBgPresets = listOf(
     0xFFF2F5F2.toInt(), 0xFFFAF6EC.toInt(), 0xFFEEF3FA.toInt(), 0xFFFBEEF0.toInt(),
@@ -300,6 +303,13 @@ private fun IslandApp(prefs: android.content.SharedPreferences, onToggleOverlay:
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { tab = 2 },
+                    icon = { Icon(Icons.Default.AccessTime, contentDescription = null) },
+                    label = { Text("时钟") },
+                    colors = navColors()
+                )
+                NavigationBarItem(
+                    selected = tab == 3,
+                    onClick = { tab = 3 },
                     icon = { Icon(Icons.Default.Palette, contentDescription = null) },
                     label = { Text("外观") },
                     colors = navColors()
@@ -309,8 +319,9 @@ private fun IslandApp(prefs: android.content.SharedPreferences, onToggleOverlay:
     ) { inner ->
         Box(Modifier.padding(inner).fillMaxSize()) {
             when (tab) {
-                0 -> IslandTab(state, onToggleOverlay, onGoAppearance = { tab = 2 })
+                0 -> IslandTab(state, onToggleOverlay, onGoAppearance = { tab = 3 })
                 1 -> CheckinTab(state)
+                2 -> ClockTab(state)
                 else -> AppearanceTab(state)
             }
             // 不起眼的小按钮：自定义应用背景色
@@ -359,7 +370,7 @@ private fun navColors() = NavigationBarItemDefaults.colors(
 )
 
 @Composable
-private fun switchColors() = SwitchDefaults.colors(
+internal fun switchColors() = SwitchDefaults.colors(
     checkedThumbColor = PageBg,
     checkedTrackColor = Accent,
     uncheckedThumbColor = SubtleText,
@@ -368,7 +379,7 @@ private fun switchColors() = SwitchDefaults.colors(
 )
 
 @Composable
-private fun chipColors() = FilterChipDefaults.filterChipColors(
+internal fun chipColors() = FilterChipDefaults.filterChipColors(
     containerColor = FieldBg,
     labelColor = MutedText,
     selectedContainerColor = AccentDark,
@@ -509,7 +520,7 @@ private fun IslandTab(state: IslandUiState, onToggleOverlay: (Boolean) -> Unit, 
             }
         }
 
-        Text("自律岛 · 版本 0.5.0", color = SubtleText, style = MaterialTheme.typography.labelSmall)
+        Text("自律岛 · 版本 0.6.0", color = SubtleText, style = MaterialTheme.typography.labelSmall)
     }
 
     if (editDialog) {
@@ -833,6 +844,7 @@ private fun fontWeightFor(fontId: String): FontWeight = when (fontId) {
 private fun CheckinTab(state: IslandUiState) {
     var showAddSheet by remember { mutableStateOf(false) }
     var retroIndex by remember { mutableIntStateOf(-1) }
+    var redIndex by remember { mutableIntStateOf(-1) }
     val tasks = state.tasks
     val done = tasks.count { TaskStore.isTaskDone(it) }
     val best = TaskStore.maxStreak(tasks)
@@ -937,6 +949,8 @@ private fun CheckinTab(state: IslandUiState) {
                         month0 = selMonth,
                         onToggle = { state.toggleTask(index) },
                         onRetro = { retroIndex = index },
+                        onRedMode = { redIndex = index },
+                        onRedDate = { day -> state.toggleTaskRedDate(index, day) },
                         onDelete = { state.removeTask(index) }
                     )
                 }
@@ -981,6 +995,65 @@ private fun CheckinTab(state: IslandUiState) {
             onToggleDate = { day -> state.toggleTaskDate(retroIndex, day) },
             onDismiss = { retroIndex = -1 }
         )
+    }
+    if (redIndex in tasks.indices) {
+        RedModeDialog(
+            task = tasks[redIndex],
+            onSelect = { mode ->
+                state.setTaskRedMode(redIndex, mode)
+                redIndex = -1
+            },
+            onDismiss = { redIndex = -1 }
+        )
+    }
+}
+
+/** Picks how missed check-ins are marked red for ONE task: off / manual / after natural day ends. */
+@Composable
+private fun RedModeDialog(task: TaskItem, onSelect: (String) -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardBg,
+        title = { Text("漏卡标红 · ${task.name}", color = OnBg) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "选择打卡失败后的标红方式。只影响这一个任务的热力图，不影响“全部任务热力图”。",
+                    color = MutedText, style = MaterialTheme.typography.bodySmall
+                )
+                RedOptionRow(
+                    "关闭标红", "不标红，漏卡日期保持浅灰",
+                    task.redMode == TaskStore.RED_OFF
+                ) { onSelect(TaskStore.RED_OFF) }
+                RedOptionRow(
+                    "自己标红", "手动点击热力图里已过去、未打卡的日期来标红或取消",
+                    task.redMode == TaskStore.RED_MANUAL
+                ) { onSelect(TaskStore.RED_MANUAL) }
+                RedOptionRow(
+                    "自然日结束自动标红", "自然日结束仍未打卡就自动标红；每周任务在自然周结束未达目标时标红",
+                    task.redMode == TaskStore.RED_AUTO
+                ) { onSelect(TaskStore.RED_AUTO) }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("取消", color = MutedText) } }
+    )
+}
+
+@Composable
+private fun RedOptionRow(title: String, desc: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        Modifier.fillMaxWidth().clip(shape)
+            .background(if (selected) RedSoft else FieldBg)
+            .border(1.dp, if (selected) Red else Color.Transparent, shape)
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Text(
+            title, color = if (selected) Red else OnBg,
+            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold
+        )
+        Text(desc, color = MutedText, fontSize = 11.sp, lineHeight = 15.sp)
     }
 }
 
@@ -1050,6 +1123,8 @@ private fun TaskBlock(
     month0: Int,
     onToggle: () -> Unit,
     onRetro: () -> Unit,
+    onRedMode: () -> Unit,
+    onRedDate: (String) -> Unit,
     onDelete: () -> Unit
 ) {
     val checkedToday = TaskStore.isCheckedToday(task)
@@ -1093,29 +1168,50 @@ private fun TaskBlock(
                 "${year}年${month0 + 1}月热力图 · 打卡 $monthDays 天",
                 color = SubtleText,
                 fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            val redOn = task.redMode != TaskStore.RED_OFF
+            Text(
+                when (task.redMode) {
+                    TaskStore.RED_MANUAL -> "● 自己标红"
+                    TaskStore.RED_AUTO -> "● 自动标红"
+                    else -> "漏卡标红"
+                },
+                color = if (redOn) Color.White else MutedText,
+                fontSize = 10.sp,
+                fontWeight = if (redOn) FontWeight.SemiBold else FontWeight.Normal,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (redOn) Red else FieldBg)
+                    .clickable { onRedMode() }
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
+            )
+            Spacer(Modifier.width(5.dp))
             Text(
                 "补签",
                 color = Accent,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
                     .background(AccentDark)
                     .clickable { onRetro() }
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
             )
         }
         Spacer(Modifier.height(6.dp))
-        TaskHeatmap(task, year, month0)
+        TaskHeatmap(task, year, month0, onTapDate = onRedDate)
     }
 }
 
-/** Compact binary heatmap for a single task and a single month. */
+/** Compact binary heatmap for a single task and a single month. Red = missed day (per-task red mode only). */
 @Composable
-private fun TaskHeatmap(task: TaskItem, year: Int, month0: Int) {
+private fun TaskHeatmap(task: TaskItem, year: Int, month0: Int, onTapDate: (String) -> Unit) {
     val todayKey = TaskStore.today()
     val (cells, _) = monthCells(year, month0)
+    val redDays = TaskStore.redDays(task, year, month0, todayKey)
+    val manual = task.redMode == TaskStore.RED_MANUAL
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(Modifier.fillMaxWidth()) {
             listOf("一", "二", "三", "四", "五", "六", "日").forEach { d ->
@@ -1130,18 +1226,31 @@ private fun TaskHeatmap(task: TaskItem, year: Int, month0: Int) {
                 week.forEach { day ->
                     val key = if (day == null) null else dateKeyOf(year, month0, day)
                     val checked = key != null && key in task.dates
+                    val red = key != null && !checked && key in redDays
                     val cellColor = when {
                         key == null -> Color.Transparent
                         checked -> Accent
+                        red -> Red
                         key > todayKey -> FutureCell
                         else -> FieldBg
                     }
+                    val tappable = manual && key != null && !checked && key < todayKey
                     Box(
-                        Modifier.weight(1f).height(11.dp).clip(RoundedCornerShape(3.dp)).background(cellColor)
+                        Modifier.weight(1f).height(11.dp).clip(RoundedCornerShape(3.dp))
+                            .background(cellColor)
+                            .then(
+                                if (tappable) Modifier.clickable { onTapDate(key!!) } else Modifier
+                            )
                     )
                 }
                 repeat(7 - week.size) { Spacer(Modifier.weight(1f)) }
             }
+        }
+        if (manual) {
+            Text(
+                "点已过去的未打卡日期可标红 / 取消标红（只影响这个任务）",
+                color = SubtleText, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp)
+            )
         }
     }
 }
@@ -1580,7 +1689,7 @@ private fun AppearanceTab(state: IslandUiState) {
             }
         }
 
-        Text("自律岛 · 版本 0.5.0", color = SubtleText, style = MaterialTheme.typography.labelSmall)
+        Text("自律岛 · 版本 0.6.0", color = SubtleText, style = MaterialTheme.typography.labelSmall)
     }
 
     if (pickerTarget != 0) {
@@ -1598,7 +1707,7 @@ private fun AppearanceTab(state: IslandUiState) {
 }
 
 @Composable
-private fun PhotoThumb(path: String, modifier: Modifier = Modifier) {
+internal fun PhotoThumb(path: String, modifier: Modifier = Modifier) {
     val bitmap = remember(path) { PhotoStore.load(path, 256) }
     if (bitmap != null) {
         Image(
@@ -1761,7 +1870,7 @@ private fun SwatchRow(
 }
 
 @Composable
-private fun ColorPickerDialog(
+internal fun ColorPickerDialog(
     title: String,
     initial: Int,
     presets: List<Int> = emptyList(),
@@ -1824,7 +1933,7 @@ private fun ColorPickerDialog(
     )
 }
 
-private fun pickTargetDateTime(context: Context, initial: Long, onPicked: (Long) -> Unit) {
+internal fun pickTargetDateTime(context: Context, initial: Long, onPicked: (Long) -> Unit) {
     val cal = Calendar.getInstance().apply {
         timeInMillis = if (initial > 0L) initial else System.currentTimeMillis() + 24L * 3600_000L
     }

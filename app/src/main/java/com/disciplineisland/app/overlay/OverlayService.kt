@@ -109,8 +109,8 @@ class OverlayService : Service() {
     private fun showOverlay() {
         if (overlayView != null) return
         val prefs = IslandPrefs.prefs(this)
-        val savedW = prefs.getInt(IslandPrefs.KEY_W, dp(200))
-        val savedH = prefs.getInt(IslandPrefs.KEY_H, dp(96))
+        val initForm = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
+        val (savedW, savedH) = savedFormSize(prefs, initForm)
         val fracX = prefs.getFloat(IslandPrefs.KEY_POS_FRAC_X, -1f)
         val fracY = prefs.getFloat(IslandPrefs.KEY_POS_FRAC_Y, -1f)
         val startX: Int
@@ -269,17 +269,56 @@ class OverlayService : Service() {
         ).show()
     }
 
-    /** Keeps the window size in step with the selected form (dot / capsule / card). */
-    private fun applyWindowSize(isDot: Boolean, form: String) {
+    private fun defaultFormSize(form: String): Pair<Int, Int> = when (form) {
+        IslandPrefs.FORM_CAPSULE -> dp(220) to dp(56)
+        IslandPrefs.FORM_STICKER -> dp(150) to dp(132)
+        IslandPrefs.FORM_DOT -> dp(60) to dp(60)
+        else -> dp(200) to dp(96)
+    }
+
+    private fun clampFormSize(form: String, w: Int, h: Int): Pair<Int, Int> = when (form) {
+        IslandPrefs.FORM_DOT -> {
+            val d = w.coerceIn(dp(40), dp(120)); d to d
+        }
+        IslandPrefs.FORM_CAPSULE -> w.coerceIn(dp(120), dp(360)) to h.coerceIn(dp(44), dp(120))
+        IslandPrefs.FORM_STICKER -> w.coerceIn(dp(132), dp(360)) to h.coerceIn(dp(124), dp(220))
+        else -> w.coerceIn(dp(120), dp(360)) to h.coerceIn(dp(48), dp(220))
+    }
+
+    /** Size remembered for each form separately; falls back to the legacy shared size for old installs. */
+    private fun savedFormSize(prefs: SharedPreferences, form: String): Pair<Int, Int> {
+        val (dw, dh) = defaultFormSize(form)
+        var w = prefs.getInt(IslandPrefs.formWidthKey(form), -1)
+        var h = prefs.getInt(IslandPrefs.formHeightKey(form), -1)
+        if (w < 0 || h < 0) {
+            val legacyW = prefs.getInt(IslandPrefs.KEY_W, -1)
+            val legacyH = prefs.getInt(IslandPrefs.KEY_H, -1)
+            when (form) {
+                IslandPrefs.FORM_CARD, IslandPrefs.FORM_STICKER -> {
+                    if (w < 0) w = if (legacyW > 0) legacyW else dw
+                    if (h < 0) h = if (legacyH > 0) legacyH else dh
+                }
+                IslandPrefs.FORM_CAPSULE -> {
+                    if (w < 0) w = if (legacyW > 0) legacyW else dw
+                    if (h < 0) h = dh
+                }
+                else -> {
+                    if (w < 0) w = dw
+                    if (h < 0) h = dh
+                }
+            }
+        }
+        return clampFormSize(form, w, h)
+    }
+
+    /** Keeps the window size in step with the selected form (card / capsule / sticker / dot). */
+    private fun applyWindowSize(collapsedFlag: Boolean, form: String) {
         val root = overlayView ?: return
         val prefs = IslandPrefs.prefs(this)
-        val baseW = prefs.getInt(IslandPrefs.KEY_W, dp(200)).coerceAtLeast(dp(120))
-        val baseH = prefs.getInt(IslandPrefs.KEY_H, dp(96)).coerceAtLeast(dp(48))
-        val (w, h) = when {
-            isDot -> dp(60) to dp(60)
-            form == IslandPrefs.FORM_CAPSULE -> baseW to dp(56)
-            form == IslandPrefs.FORM_STICKER -> baseW.coerceAtLeast(dp(132)) to baseH.coerceAtLeast(dp(124))
-            else -> baseW to baseH
+        val (w, h) = if (collapsedFlag && form != IslandPrefs.FORM_DOT) {
+            dp(60) to dp(60)
+        } else {
+            savedFormSize(prefs, form)
         }
         if ((params.width != w || params.height != h) && root.isAttachedToWindow) {
             params.width = w
@@ -322,7 +361,7 @@ class OverlayService : Service() {
         handleBox?.alpha = if (locked) 0.9f else 0.42f
         handleDot?.let { styleHandle(it, locked, text) }
 
-        applyWindowSize(isDot, form)
+        applyWindowSize(collapsed, form)
 
         if (isDot) {
             val drawable = GradientDrawable().apply {
@@ -336,7 +375,10 @@ class OverlayService : Service() {
             dotView?.visibility = View.VISIBLE
             dotView?.apply {
                 setTextColor(text)
-                textSize = size.coerceAtMost(15f)
+                val dotScale = if (form == IslandPrefs.FORM_DOT && !collapsed) {
+                    (params.width.toFloat() / dp(60)).coerceIn(0.75f, 2f)
+                } else 1f
+                textSize = (size.coerceAtMost(15f) * dotScale).coerceAtMost(30f)
                 this.typeface = typeface
                 this.text = DisplayFormat.dotText(prefs)
             }
@@ -362,7 +404,8 @@ class OverlayService : Service() {
                 capsuleView?.visibility = View.VISIBLE
                 capsuleView?.apply {
                     setTextColor(text)
-                    textSize = size.coerceAtMost(22f)
+                    val capScale = (savedFormSize(prefs, form).second.toFloat() / dp(56)).coerceIn(0.85f, 1.9f)
+                    textSize = (size.coerceAtMost(22f) * capScale).coerceAtMost(36f)
                     this.typeface = typeface
                     val padEnd = if (picture == IslandPrefs.PICTURE_GROWTH) dp(56) else dp(14)
                     setPadding(dp(14), 0, padEnd, 0)
@@ -562,8 +605,12 @@ class OverlayService : Service() {
                     initialTouchY = event.rawY
                     downAt = System.currentTimeMillis()
                     moved = false
-                    resizing = !isDot && form != IslandPrefs.FORM_CAPSULE &&
-                        event.x >= v.width - dp(30) && event.y >= v.height - dp(30)
+                    // All four forms can be resized from the bottom-right grip; a folded dot is temporary and move-only.
+                    val gripPx = if (form == IslandPrefs.FORM_DOT) {
+                        (v.width * 0.42f).toInt().coerceAtLeast(dp(16))
+                    } else dp(30)
+                    resizing = !collapsed &&
+                        event.x >= v.width - gripPx && event.y >= v.height - gripPx
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -571,8 +618,16 @@ class OverlayService : Service() {
                     val dy = (event.rawY - initialTouchY).toInt()
                     if (abs(dx) > dp(3) || abs(dy) > dp(3)) moved = true
                     if (resizing) {
-                        params.width = (initialWidth + dx).coerceIn(dp(120), dp(360))
-                        params.height = (initialHeight + dy).coerceIn(dp(48), dp(220))
+                        if (form == IslandPrefs.FORM_DOT) {
+                            // Dot scales proportionally to stay a perfect circle (diameter 40–120 dp).
+                            val d = (initialWidth + maxOf(dx, dy)).coerceIn(dp(40), dp(120))
+                            params.width = d
+                            params.height = d
+                        } else {
+                            val (nw, nh) = clampFormSize(form, initialWidth + dx, initialHeight + dy)
+                            params.width = nw
+                            params.height = nh
+                        }
                     } else {
                         params.x = initialX + dx
                         params.y = initialY + dy
@@ -615,8 +670,13 @@ class OverlayService : Service() {
         val editor = prefs.edit()
             .putInt(IslandPrefs.KEY_X, params.x).putInt(IslandPrefs.KEY_Y, params.y)
             .putFloat(IslandPrefs.KEY_POS_FRAC_X, -1f).putFloat(IslandPrefs.KEY_POS_FRAC_Y, -1f)
-        if (!collapsed && form != IslandPrefs.FORM_DOT && form != IslandPrefs.FORM_CAPSULE) {
-            editor.putInt(IslandPrefs.KEY_W, params.width).putInt(IslandPrefs.KEY_H, params.height)
+        if (!collapsed) {
+            // Every form keeps its own size so switching forms never overwrites another form's size.
+            val (w, h) = clampFormSize(form, params.width, params.height)
+            editor.putInt(IslandPrefs.formWidthKey(form), w).putInt(IslandPrefs.formHeightKey(form), h)
+            if (form == IslandPrefs.FORM_CARD || form == IslandPrefs.FORM_STICKER) {
+                editor.putInt(IslandPrefs.KEY_W, w).putInt(IslandPrefs.KEY_H, h)
+            }
         }
         editor.apply()
     }
