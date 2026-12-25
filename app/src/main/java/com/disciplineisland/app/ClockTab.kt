@@ -4,6 +4,7 @@ import android.content.Intent
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -401,20 +402,30 @@ fun ClockTab(state: IslandUiState) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             apps.forEach { app ->
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        Modifier.size(22.dp).clip(RoundedCornerShape(7.dp)).background(appColor(app.pkg)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            app.label.take(1),
-                                            color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold
+                                    val icon = app.icon
+                                    if (icon != null) {
+                                        Image(
+                                            bitmap = icon,
+                                            contentDescription = app.label,
+                                            modifier = Modifier.size(22.dp),
+                                            contentScale = ContentScale.Fit
                                         )
+                                    } else {
+                                        Box(
+                                            Modifier.size(22.dp).clip(RoundedCornerShape(7.dp)).background(appColor(app.pkg)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                app.label.take(1),
+                                                color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold
+                                            )
+                                        }
                                     }
                                     Spacer(Modifier.width(8.dp))
                                     Text(
                                         app.label, color = OnBg, fontSize = 12.sp,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.width(72.dp)
+                                        modifier = Modifier.width(82.dp)
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Box(

@@ -73,6 +73,7 @@ Android 版见 [v0.7.0](https://github.com/hnsbx/DisciplineIsland/releases/tag/v
 - **悬浮窗空内容占位文字**：没有可显示内容时显示「点击输入文字」（不再自动填入文字）
 - **相册图片不再丢**：悬浮窗图片（`overlay_photo_*`）与大屏时钟背景（`clock_photo_*`）分别保存、互不覆盖，重启后仍在
 - 新增 `PACKAGE_USAGE_STATS` 权限声明（特殊权限，只能由用户在系统设置里手动授予）
+- 各应用明细显示真实的应用图标与名称（补充 `QUERY_ALL_PACKAGES` 声明，不再显示包名后缀如 `aweme` / `mobileqq`）；只列出有桌面入口的应用
 - 数据与 0.6.0 兼容，可直接覆盖安装
 
 ### 安装
