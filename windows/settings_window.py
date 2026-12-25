@@ -1,4 +1,4 @@
-"""主界面：四 Tab（岛 / 打卡 / 时钟 / 外观）+ 每日一句 + 热力图 + 皮肤 + 形状与图画设置 + 大屏时钟与待办倒计时。"""
+"""主界面：五 Tab（岛 / 打卡 / 待办 / 时钟 / 外观）+ 每日一句 + 热力图 + 皮肤 + 形状与图画设置 + 待办清单与待办番茄钟 + 屏幕使用与大屏时钟。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -11,14 +11,14 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, 
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
     QDateTimeEdit, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
+    QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
     QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from quotes import quote_for_today
 from render import island_radius, paint_island
 from store import (
-    APP_VERSION, BG_SWATCHES, CLOCK_BG_PRESETS, FONTS, FORM_MINS, FORM_SIZES, FORMS,
+    APP_BG_PRESETS, APP_VERSION, BG_SWATCHES, CLOCK_BG_PRESETS, FONTS, FORM_MINS, FORM_SIZES, FORMS,
     GROWTH_NAMES, PATTERNS, PICTURES, SKINS, TEXT_SWATCHES, Store, growth_stage,
     target_datetime_text, today_str,
 )
@@ -778,8 +778,6 @@ class IslandPage(QScrollArea):
         if self._loading:
             return
         self.store.update(**{key: checked})
-        if key == "show_text" and checked and not (self.store.data.get("custom_text") or "").strip():
-            self.store.update(custom_text="专注当下")
 
     def _on_text_changed(self):
         if self._loading:
@@ -1150,6 +1148,17 @@ class AppearancePage(QScrollArea):
         v.setContentsMargins(16, 6, 16, 16)
         v.setSpacing(12)
 
+        # App 背景色（原右上角「底色」按钮，收进外观页顶部；只改 App 自己的页面底色）
+        abc = Card()
+        abc.v.addWidget(section_label("App 背景色"))
+        self.app_bg_grid = ColorGrid(APP_BG_PRESETS, pal, lambda c: self.store.update(app_bg=c), cols=6)
+        abc.v.addWidget(self.app_bg_grid)
+        self.app_bg_custom = ghost("自定义背景色…")
+        self.app_bg_custom.clicked.connect(lambda: self._pick_custom_color("app_bg", "选择 App 背景色"))
+        abc.v.addWidget(self.app_bg_custom)
+        abc.v.addWidget(muted_label("只改变 App 自己的页面底色，不影响悬浮窗，也不改文字颜色。"))
+        v.addWidget(abc)
+
         self.preview = StageWidget(store, pal, 150)
         v.addWidget(self.preview)
 
@@ -1300,8 +1309,10 @@ class AppearancePage(QScrollArea):
             "图片 (*.png *.jpg *.jpeg *.bmp *.webp *.gif)"
         )
         if path:
-            self.store.update(photo_path=path, picture="photo")
-            self.refresh()
+            saved = self.store.import_photo(path, "overlay")
+            if saved:
+                self.store.update(photo_path=saved, picture="photo")
+                self.refresh()
 
     def _set_scrim(self, v: int):
         if self._loading:
@@ -1346,6 +1357,7 @@ class AppearancePage(QScrollArea):
         self.growth_label.setText(
             f"按最长连续天数生长：1 天种子 · 7 天发芽 · 14 天小树 · 21 天成林\n当前最长连续 {days} 天 → {GROWTH_NAMES[stage]}"
         )
+        self.app_bg_grid.set_current(str(d.get("app_bg", "")))
         self.bg_grid.set_current(str(d.get("bg", "")))
         self.text_grid.set_current(str(d.get("text_color", "")))
         self.opacity_row.set_value(int(round(float(d.get("opacity", 0.96)) * 100)))
@@ -1667,20 +1679,201 @@ class AddTodoDialog(ThemedDialog):
         self.accept()
 
 
-class ClockPage(QScrollArea):
-    """时钟页：板块 1 大屏时钟（底色/相册图片、显示秒、显示日期）；板块 2 待办倒计时（同一时刻只跑一个）。"""
+# --------------------------------------------------------------------------- 屏幕使用（时钟页）
+_USAGE_APP_COLORS = ["#2BAE67", "#1F2024", "#FB7299", "#3B82F6", "#E07A5F", "#8B5CF6", "#0EA5E9", "#F59E0B"]
 
-    def __init__(self, store: Store, pal: dict):
+
+def _fmt_usage(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return "0 分钟" if sec <= 0 else "不到 1 分钟"
+    mins = sec // 60
+    h, m = divmod(mins, 60)
+    if h > 0 and m > 0:
+        return f"{h} 小时 {m} 分"
+    if h > 0:
+        return f"{h} 小时"
+    return f"{m} 分钟"
+
+
+def _fmt_minutes(minutes: int) -> str:
+    m = max(1, int(minutes))
+    h, r = divmod(m, 60)
+    if h > 0 and r > 0:
+        return f"{h} 小时 {r} 分"
+    if h > 0:
+        return f"{h} 小时"
+    return f"{m} 分钟"
+
+
+class UsageBars(QWidget):
+    """近 7 日使用时长柱状图，最右一根是今天。"""
+
+    def __init__(self, store: Store, monitor=None, accent: str = "#1F7A5C", parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.monitor = monitor
+        self.accent = accent
+        self.setFixedHeight(94)
+
+    def paintEvent(self, e):
+        pend = self.monitor.pending() if self.monitor is not None else None
+        days = self.store.usage_range_days(7, pend)
+        vals = [v for _, v in days]
+        mx = max(vals + [1])
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        pad_top, pad_bottom = 16, 18
+        gap = 8.0
+        bw = max(6.0, (w - gap * 6) / 7.0)
+        base = h - pad_bottom
+        wk = "一二三四五六日"
+        for i, (day_s, v) in enumerate(days):
+            x = i * (bw + gap)
+            bh = max(3.0, (base - pad_top) * (v / mx)) if v > 0 else 2.0
+            is_today = i == 6
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(self.accent) if is_today else QColor("#B4DACB"))
+            p.drawRoundedRect(QRectF(x, base - bh, bw, bh), 4, 4)
+            try:
+                dd = dt.date.fromisoformat(day_s)
+                label = "今" if is_today else wk[dd.weekday()]
+            except Exception:
+                label = "今" if is_today else "·"
+            f = QFont("Microsoft YaHei UI")
+            f.setPixelSize(10)
+            f.setBold(is_today)
+            p.setFont(f)
+            p.setPen(QColor(self.accent) if is_today else QColor("#8C9794"))
+            p.drawText(QRectF(x - 6, base + 2, bw + 12, 15), Qt.AlignHCenter | Qt.AlignTop, label)
+            if is_today and v > 0:
+                txt = _fmt_usage(v).replace(" 分钟", "分").replace(" 小时 ", "h").replace(" 小时", "h")
+                f2 = QFont("Microsoft YaHei UI")
+                f2.setPixelSize(10)
+                f2.setBold(True)
+                p.setFont(f2)
+                p.setPen(QColor(self.accent))
+                p.drawText(QRectF(x - 26, base - bh - 16, bw + 52, 15), Qt.AlignHCenter | Qt.AlignBottom, txt)
+        p.end()
+
+
+class RemindDialog(ThemedDialog):
+    """使用提醒：今日额度 / 倒计时两种模式，时长与震动可调。"""
+
+    def __init__(self, parent, pal: dict, store: Store, monitor=None):
+        super().__init__(parent, pal, "使用提醒")
+        self.store = store
+        self.monitor = monitor
+        self.result = None
+        d = store.data
+        self.mode = str(d.get("usage_remind_mode") or "quota")
+        self.minutes = int(d.get("usage_remind_minutes") or 60)
+        self.v.addWidget(muted_label("到点后悬浮窗会变深红并显示「时间到」；轻点悬浮窗，或在时钟页点「知道了」即可解除。"))
+        self.v.addWidget(QLabel("提醒方式"))
+        mrow = QHBoxLayout()
+        mrow.setSpacing(8)
+        self.mode_chips: dict[str, QPushButton] = {}
+        for key, label in (("quota", "今日额度"), ("countdown", "倒计时")):
+            b = chip(label, True)
+            b.clicked.connect(lambda checked=False, k=key: self._set_mode(k))
+            mrow.addWidget(b)
+            self.mode_chips[key] = b
+        self.v.addLayout(mrow)
+        self.mode_desc = muted_label("")
+        self.v.addWidget(self.mode_desc)
+        self.v.addWidget(QLabel("时长"))
+        qrow = QHBoxLayout()
+        qrow.setSpacing(6)
+        self.quick_chips: list[tuple[int, QPushButton]] = []
+        for m in (15, 30, 60, 90, 120):
+            b = chip(f"{m} 分")
+            b.setStyleSheet("padding: 6px 2px; font-size: 12px;")
+            b.clicked.connect(lambda checked=False, mm=m: self._set_minutes(mm))
+            qrow.addWidget(b)
+            self.quick_chips.append((m, b))
+        self.v.addLayout(qrow)
+        self.spin = QSpinBox()
+        self.spin.setRange(1, 600)
+        self.spin.setValue(self.minutes)
+        self.spin.setSuffix(" 分钟")
+        self.spin.valueChanged.connect(self._on_spin)
+        self.v.addWidget(self.spin)
+        self.vib = QCheckBox("震动提醒")
+        self.vib.setChecked(bool(d.get("usage_remind_vibrate", True)))
+        self.v.addWidget(self.vib)
+        self.info = muted_label("")
+        self.info.setWordWrap(True)
+        self.v.addWidget(self.info)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        c = ghost("取消")
+        c.clicked.connect(self.reject)
+        self.ok = primary("开启提醒")
+        self.ok.clicked.connect(self._ok)
+        btns.addWidget(c)
+        btns.addWidget(self.ok)
+        self.v.addLayout(btns)
+        self.setMinimumWidth(380)
+        self._sync()
+
+    def _set_mode(self, key: str):
+        self.mode = key
+        self._sync()
+
+    def _set_minutes(self, m: int):
+        self.minutes = int(m)
+        self.spin.blockSignals(True)
+        self.spin.setValue(self.minutes)
+        self.spin.blockSignals(False)
+        self._sync()
+
+    def _on_spin(self, v: int):
+        self.minutes = int(v)
+        self._sync()
+
+    def _sync(self):
+        for k, b in self.mode_chips.items():
+            b.setChecked(k == self.mode)
+        for m, b in self.quick_chips:
+            b.setChecked(m == self.minutes)
+        if self.mode == "quota":
+            self.mode_desc.setText("每天使用电脑累计达到额度时提醒一次")
+            self.ok.setText("开启提醒")
+        else:
+            self.mode_desc.setText("从现在开始倒计时，时间到提醒一次")
+            self.ok.setText("开始倒计时提醒")
+        pend = self.monitor.pending() if self.monitor is not None else None
+        today = self.store.usage_today_seconds(pend)
+        if self.mode == "quota":
+            limit = self.minutes * 60
+            if limit <= today:
+                self.info.setStyleSheet("color: #B23A3A; font-size: 12px;")
+                self.info.setText(f"今日已用 {_fmt_usage(today)}，已超过该额度，开启后会立刻提醒。")
+            else:
+                self.info.setStyleSheet("")
+                self.info.setText(f"今日已用 {_fmt_usage(today)}，额度还剩 {_fmt_usage(limit - today)}。")
+        else:
+            self.info.setStyleSheet("")
+            self.info.setText(f"将在 {_fmt_minutes(self.minutes)}后提醒；同一时刻只跑一个倒计时提醒。")
+
+    def _ok(self):
+        self.result = (self.mode, int(self.minutes), bool(self.vib.isChecked()))
+        self.accept()
+
+
+class ClockPage(QScrollArea):
+    """时钟页：上面「屏幕使用」（今日/近7日、使用提醒、各应用明细），下面「大屏时钟」。"""
+
+    def __init__(self, store: Store, pal: dict, monitor=None):
         super().__init__()
         self.store = store
         self.pal = pal
-        self._cd_sig: str | None = None
-        self._finished_text = ""
+        self.monitor = monitor
+        self._range = 0            # 0 今日 / 1 近7日
+        self._expanded = False     # 各应用明细是否展开
         self._clock_win: ClockWindow | None = None
-        self.cd_time_lbl: QLabel | None = None
-        self.cd_bar: QProgressBar | None = None
-        self.cd_pause_btn: QPushButton | None = None
-        self.cd_detail_lbl: QLabel | None = None
+        self._app_sig: str | None = None
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
@@ -1690,7 +1883,80 @@ class ClockPage(QScrollArea):
         v.setContentsMargins(16, 6, 16, 16)
         v.setSpacing(12)
 
-        # ---------- 板块 1：大屏时钟 ----------
+        # ---------- 屏幕使用 ----------
+        ucard = Card()
+        head = QHBoxLayout()
+        head.addWidget(section_label("屏幕使用"))
+        head.addStretch(1)
+        self.range_chips: list[QPushButton] = []
+        for i, label in enumerate(("今日", "近7日")):
+            b = chip(label, True)
+            b.setFixedHeight(30)
+            b.clicked.connect(lambda checked=False, idx=i: self._set_range(idx))
+            head.addWidget(b)
+            self.range_chips.append(b)
+        ucard.v.addLayout(head)
+
+        self.alert_row = QWidget()
+        al = QHBoxLayout(self.alert_row)
+        al.setContentsMargins(10, 6, 8, 6)
+        al.setSpacing(8)
+        self.alert_lbl = QLabel("⏰ 时间到啦，放下电脑歇一会儿吧")
+        self.alert_lbl.setStyleSheet("color: #9B2F2F; font-size: 13px; font-weight: 700;")
+        self.alert_lbl.setWordWrap(True)
+        al.addWidget(self.alert_lbl, 1)
+        ack = ghost("知道了")
+        ack.clicked.connect(self._dismiss_alert)
+        al.addWidget(ack)
+        self.alert_row.setStyleSheet("QWidget { background: #FBE6E6; border-radius: 12px; }")
+        self.alert_row.hide()
+        ucard.v.addWidget(self.alert_row)
+
+        self.total_lbl = QLabel("0 分钟")
+        self.total_lbl.setStyleSheet("font-size: 28px; font-weight: 700;")
+        ucard.v.addWidget(self.total_lbl)
+        self.sub_lbl = muted_label("今日已用")
+        ucard.v.addWidget(self.sub_lbl)
+        self.bars = UsageBars(store, monitor, accent=pal["accent"])
+        self.bars.hide()
+        ucard.v.addWidget(self.bars)
+
+        rrow = QHBoxLayout()
+        rrow.setSpacing(8)
+        rt = QVBoxLayout()
+        rt.setSpacing(2)
+        self.remind_title = QLabel("使用提醒 · 今日额度")
+        self.remind_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self.remind_desc = muted_label("")
+        self.remind_desc.setWordWrap(True)
+        rt.addWidget(self.remind_title)
+        rt.addWidget(self.remind_desc)
+        rrow.addLayout(rt, 1)
+        self.remind_btn = ghost("设置")
+        self.remind_btn.clicked.connect(self._open_remind)
+        rrow.addWidget(self.remind_btn)
+        self.remind_switch = ToggleSwitch(pal)
+        self.remind_switch.clicked.connect(self._toggle_remind)
+        rrow.addWidget(self.remind_switch)
+        ucard.v.addLayout(rrow)
+        self.prog = QProgressBar()
+        self.prog.setRange(0, 1000)
+        self.prog.setTextVisible(False)
+        self.prog.setFixedHeight(6)
+        ucard.v.addWidget(self.prog)
+
+        self.detail_btn = ghost("查看各应用明细 ▾")
+        self.detail_btn.clicked.connect(self._toggle_detail)
+        ucard.v.addWidget(self.detail_btn)
+        self.app_host = QWidget()
+        self.app_box = QVBoxLayout(self.app_host)
+        self.app_box.setContentsMargins(0, 2, 0, 0)
+        self.app_box.setSpacing(7)
+        self.app_host.hide()
+        ucard.v.addWidget(self.app_host)
+        v.addWidget(ucard)
+
+        # ---------- 大屏时钟 ----------
         ccard = Card()
         ccard.v.addWidget(section_label("大屏时钟"))
         ccard.v.addWidget(muted_label("全屏桌面电子钟：底色可换，也可以用你相册里的图片；显示秒、显示日期可分别开关。"))
@@ -1727,22 +1993,12 @@ class ClockPage(QScrollArea):
         ph.addWidget(clear)
         ccard.v.addWidget(prow)
         v.addWidget(ccard)
-
-        # ---------- 板块 2：待办倒计时 ----------
-        tcard = Card()
-        tcard.v.addWidget(section_label("待办倒计时"))
-        tcard.v.addWidget(muted_label("给待办设置时长或截止时刻，点开始后倒计时。同一时刻只运行一个倒计时；到点会用托盘消息和提示音提醒你。"))
-        self.cd_host = QWidget()
-        self.cd_box = QVBoxLayout(self.cd_host)
-        self.cd_box.setContentsMargins(0, 0, 0, 0)
-        self.cd_box.setSpacing(8)
-        tcard.v.addWidget(self.cd_host)
-        v.addWidget(tcard)
         v.addStretch(1)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(200)
-        self._timer.timeout.connect(self._tick)
+        self._timer.setInterval(2000)
+        self._timer.timeout.connect(self._refresh_usage)
+        self._timer.start()
         self.store.changed.connect(self._on_store)
         self.refresh(force=True)
 
@@ -1767,7 +2023,9 @@ class ClockPage(QScrollArea):
             "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp *.gif)",
         )
         if path:
-            self.store.update(clock_photo=path)
+            saved = self.store.import_photo(path, "clock")
+            if saved:
+                self.store.update(clock_photo=saved)
 
     def _open_fullscreen(self):
         if self._clock_win is None:
@@ -1780,6 +2038,130 @@ class ClockPage(QScrollArea):
             except Exception:
                 scr = None
         self._clock_win.show_full(scr)
+
+    # ---------- 屏幕使用 ----------
+    def _set_range(self, idx: int):
+        self._range = 0 if idx == 0 else 1
+        self._refresh_usage()
+
+    def _toggle_detail(self):
+        self._expanded = not self._expanded
+        self.app_host.setVisible(self._expanded)
+        self.detail_btn.setText("收起各应用明细 ▴" if self._expanded else "查看各应用明细 ▾")
+        self._app_sig = None
+        self._refresh_usage()
+
+    def _toggle_remind(self):
+        on = bool(self.remind_switch.isChecked())
+        if on:
+            self.store.remind_set(on=True, mode=str(self.store.data.get("usage_remind_mode") or "quota"),
+                                  minutes=int(self.store.data.get("usage_remind_minutes") or 60), start=True)
+        else:
+            self.store.remind_set(on=False)
+        self._refresh_usage()
+
+    def _open_remind(self):
+        dlg = RemindDialog(self.window(), self.pal, self.store, self.monitor)
+        if dlg.exec() and dlg.result:
+            mode, minutes, vib = dlg.result
+            self.store.remind_set(on=True, mode=mode, minutes=minutes, vibrate=vib, start=True)
+            self._refresh_usage()
+
+    def _dismiss_alert(self):
+        self.store.remind_dismiss()
+        self._refresh_usage()
+
+    def _clear_app_rows(self):
+        while self.app_box.count():
+            item = self.app_box.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _rebuild_app_rows(self, apps: list[tuple[str, int]]):
+        self._clear_app_rows()
+        if not apps:
+            self.app_box.addWidget(muted_label("暂时没有应用使用记录（打包运行时会统计前台程序）。"))
+            return
+        mx = max([v for _, v in apps] + [1])
+        for i, (name, sec) in enumerate(apps[:8]):
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(8)
+            dot = QLabel(name[:1])
+            dot.setAlignment(Qt.AlignCenter)
+            dot.setFixedSize(22, 22)
+            col = _USAGE_APP_COLORS[i % len(_USAGE_APP_COLORS)]
+            dot.setStyleSheet(f"background: {col}; color: white; border-radius: 6px; font-size: 11px; font-weight: 700;")
+            h.addWidget(dot)
+            nm = QLabel(name)
+            nm.setFixedWidth(88)
+            nm.setToolTip(name)
+            fm = QFontMetricsF(nm.font())
+            nm.setText(fm.elidedText(name, Qt.ElideRight, 84))
+            h.addWidget(nm)
+            bar = QProgressBar()
+            bar.setRange(0, 1000)
+            bar.setValue(int(sec * 1000 / mx))
+            bar.setTextVisible(False)
+            bar.setFixedHeight(6)
+            h.addWidget(bar, 1)
+            val = QLabel(_fmt_usage(sec))
+            val.setStyleSheet(f"color: {self.pal['muted']}; font-size: 11px;")
+            val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            val.setFixedWidth(84)
+            h.addWidget(val)
+            self.app_box.addWidget(row)
+
+    def _refresh_usage(self):
+        d = self.store.data
+        pend = self.monitor.pending() if self.monitor is not None else None
+        days = self.store.usage_range_days(7, pend)
+        today = days[-1][1] if days else 0
+        week = sum(v for _, v in days)
+        shown = today if self._range == 0 else week
+        self.total_lbl.setText(_fmt_usage(shown))
+        if self._range == 0:
+            self.sub_lbl.setText("今日已用")
+        else:
+            self.sub_lbl.setText(f"近7日累计 · 日均 {_fmt_usage(week // 7)}")
+        self.bars.setVisible(self._range == 1)
+        for i, b in enumerate(self.range_chips):
+            b.setChecked(i == self._range)
+        if self._range == 1:
+            self.bars.update()
+
+        mode = str(d.get("usage_remind_mode") or "quota")
+        minutes = int(d.get("usage_remind_minutes") or 60)
+        limit = max(1, minutes) * 60
+        cd_end_ms = int(d.get("usage_remind_cd_end") or 0)
+        now_ms = int(time.time() * 1000)
+        self.remind_title.setText("使用提醒 · " + ("倒计时" if mode == "countdown" else "今日额度"))
+        if mode == "countdown":
+            if cd_end_ms > now_ms:
+                desc = f"还剩 {_fmt_remaining(cd_end_ms - now_ms)}后提醒"
+                frac = max(0.0, min(1.0, (cd_end_ms - now_ms) / (limit * 1000.0)))
+            else:
+                desc = f"{_fmt_minutes(minutes)}后提醒"
+                frac = 0.0
+        else:
+            left = max(0, limit - today)
+            desc = f"每日上限 {_fmt_minutes(minutes)} · " + ("今日额度已用完" if left <= 0 else f"今日还剩 {_fmt_usage(left)}")
+            frac = max(0.0, min(1.0, today / float(limit)))
+        self.remind_desc.setText(desc)
+        self.remind_switch.setChecked(bool(d.get("usage_remind_on")))
+        self.prog.setValue(int(frac * 1000))
+        self.alert_row.setVisible(bool(d.get("usage_alert_active")))
+
+        if self._expanded:
+            sig = f"{self._range}|{today}|{week}|" + ",".join(f"{k}:{v}" for k, v in self.store.usage_apps(1 if self._range == 0 else 7, pend))
+            if sig != self._app_sig:
+                self._app_sig = sig
+                apps = self.store.usage_apps(1 if self._range == 0 else 7, pend)
+                self._rebuild_app_rows(apps)
 
     # ---------- 刷新 ----------
     def _on_store(self):
@@ -1797,7 +2179,361 @@ class ClockPage(QScrollArea):
     def refresh(self, force: bool = False):
         self._sync_clock_ui()
         self.preview.update()
+        self._refresh_usage()
+        if self.monitor is None:
+            try:
+                self.store.check_reminder(self.store.usage_today_seconds(None))
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------- 待办页（待办清单 + 待办番茄钟）
+class PlanRow(QFrame):
+    """待办清单的一行：单击划掉 / 恢复（多选模式下勾选），长按约 0.5 秒进入多选。"""
+
+    clicked = Signal(str)
+    long_pressed = Signal(str)
+
+    def __init__(self, item: dict, pal: dict, select_mode: bool = False, picked: bool = False, parent=None):
+        super().__init__(parent)
+        self.item = item
+        self.pal = pal
+        self.select_mode = select_mode
+        self.picked = picked
+        self._long_fired = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(480)
+        self._timer.timeout.connect(self._fire_long)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(42)
+        self._apply_style()
+
+    def _apply_style(self):
+        bg = self.pal["accent_soft"] if self.picked else "transparent"
+        self.setStyleSheet(
+            f"PlanRow {{ background: {bg}; border: none; border-bottom: 1px solid {self.pal['outline']}; }}"
+        )
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._long_fired = False
+            self._timer.start()
+            e.accept()
+        else:
+            super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._timer.stop()
+            if not self._long_fired:
+                self.clicked.emit(str(self.item.get("id")))
+            e.accept()
+        else:
+            super().mouseReleaseEvent(e)
+
+    def _fire_long(self):
+        self._long_fired = True
+        self.long_pressed.emit(str(self.item.get("id")))
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        done = bool(self.item.get("done"))
+        accent = QColor(self.pal["accent"])
+        if self.select_mode:
+            cx, cy, r = 24.0, h / 2.0, 9.0
+            if self.picked:
+                p.setPen(Qt.NoPen)
+                p.setBrush(accent)
+                p.drawEllipse(QPointF(cx, cy), r, r)
+                p.setPen(QPen(QColor("white"), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawLine(QPointF(cx - 4.2, cy), QPointF(cx - 1.2, cy + 3.4))
+                p.drawLine(QPointF(cx - 1.2, cy + 3.4), QPointF(cx + 4.4, cy - 3.2))
+            else:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor("#B9C6C1"), 1.8))
+                p.drawEllipse(QPointF(cx, cy), r, r)
+            tx = 44.0
+            right_pad = 16.0
+        else:
+            bx, s = w - 34.0, 20.0
+            by = h / 2.0 - s / 2.0
+            if done:
+                p.setPen(Qt.NoPen)
+                p.setBrush(accent)
+                p.drawRoundedRect(QRectF(bx, by, s, s), 6, 6)
+                p.setPen(QPen(QColor("white"), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawLine(QPointF(bx + 4.4, by + 10.4), QPointF(bx + 8.4, by + 14.2))
+                p.drawLine(QPointF(bx + 8.4, by + 14.2), QPointF(bx + 15.4, by + 6.2))
+            else:
+                p.setPen(QPen(QColor("#B9C6C1"), 1.8))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(QRectF(bx, by, s, s), 6, 6)
+            tx = 16.0
+            right_pad = 54.0
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(14)
+        f.setStrikeOut(done)
+        p.setFont(f)
+        p.setPen(QColor(self.pal["subtle"]) if done else QColor(self.pal["text"]))
+        max_w = max(40.0, w - tx - right_pad)
+        txt = QFontMetricsF(f).elidedText(str(self.item.get("text") or ""), Qt.ElideRight, max_w)
+        p.drawText(QRectF(tx, 0, max_w, h), Qt.AlignVCenter | Qt.AlignLeft, txt)
+        p.end()
+
+
+class PlanPage(QScrollArea):
+    """待办页：待办清单（未完成 / 已完成，长按多选删除）+ 待办番茄钟（原时钟页的倒计时）。"""
+
+    def __init__(self, store: Store, pal: dict):
+        super().__init__()
+        self.store = store
+        self.pal = pal
+        self._selected: set[str] = set()
+        self._select_mode = False
+        self._cd_sig: str | None = None
+        self._plan_sig: str | None = None
+        self._finished_text = ""
+        self.cd_time_lbl: QLabel | None = None
+        self.cd_bar: QProgressBar | None = None
+        self.cd_pause_btn: QPushButton | None = None
+        self.cd_detail_lbl: QLabel | None = None
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        host = QWidget()
+        self.setWidget(host)
+        v = QVBoxLayout(host)
+        v.setContentsMargins(16, 6, 16, 16)
+        v.setSpacing(12)
+
+        # 添加一条待办
+        addrow, ah = hrow()
+        self.plan_input = QLineEdit()
+        self.plan_input.setPlaceholderText("添加一条待办…")
+        self.plan_input.setMaxLength(120)
+        self.plan_input.returnPressed.connect(self._add_plan)
+        ah.addWidget(self.plan_input, 1)
+        addb = primary("＋")
+        addb.setFixedSize(44, 38)
+        addb.setStyleSheet("font-size: 20px; padding: 0;")
+        addb.setToolTip("添加待办")
+        addb.clicked.connect(self._add_plan)
+        ah.addWidget(addb)
+        v.addWidget(addrow)
+
+        # 待办番茄钟（顶部：未运行时一行，运行时大卡）
+        tcard = Card()
+        self.cd_host = QWidget()
+        self.cd_box = QVBoxLayout(self.cd_host)
+        self.cd_box.setContentsMargins(0, 0, 0, 0)
+        self.cd_box.setSpacing(8)
+        tcard.v.addWidget(self.cd_host)
+        v.addWidget(tcard)
+
+        # 多选提示栏
+        self.select_bar = QWidget()
+        sl = QHBoxLayout(self.select_bar)
+        sl.setContentsMargins(12, 6, 8, 6)
+        sl.setSpacing(6)
+        self.select_lbl = QLabel("已选 0 条")
+        self.select_lbl.setStyleSheet(f"color: {pal['accent']}; font-size: 12px; font-weight: 700;")
+        sl.addWidget(self.select_lbl, 1)
+        allb = ghost("全选")
+        allb.clicked.connect(self._select_all)
+        sl.addWidget(allb)
+        cancelb = ghost("取消")
+        cancelb.clicked.connect(self._exit_select)
+        sl.addWidget(cancelb)
+        self.select_bar.setStyleSheet(f"QWidget {{ background: {pal['accent_soft']}; border-radius: 12px; }}")
+        self.select_bar.hide()
+        v.addWidget(self.select_bar)
+
+        # 未完成
+        hrow1 = QHBoxLayout()
+        self.undone_title = section_label("未完成")
+        self.undone_count = QLabel("0")
+        self.undone_count.setStyleSheet(
+            f"background: {pal['accent_soft']}; color: {pal['accent']}; border-radius: 9px;"
+            " padding: 1px 7px; font-size: 11px; font-weight: 700;"
+        )
+        hrow1.addWidget(self.undone_title)
+        hrow1.addWidget(self.undone_count)
+        hrow1.addStretch(1)
+        self.plan_hint = muted_label("点右侧方框划掉 · 长按一条进入多选删除")
+        hrow1.addWidget(self.plan_hint)
+        v.addLayout(hrow1)
+        self.undone_host = QWidget()
+        self.undone_box = QVBoxLayout(self.undone_host)
+        self.undone_box.setContentsMargins(0, 0, 0, 0)
+        self.undone_box.setSpacing(0)
+        v.addWidget(self.undone_host)
+
+        # 已完成
+        hrow2 = QHBoxLayout()
+        self.done_title = section_label("已完成")
+        self.done_count = QLabel("0")
+        self.done_count.setStyleSheet(
+            f"background: {pal['field']}; color: {pal['muted']}; border-radius: 9px;"
+            " padding: 1px 7px; font-size: 11px; font-weight: 700;"
+        )
+        hrow2.addWidget(self.done_title)
+        hrow2.addWidget(self.done_count)
+        hrow2.addStretch(1)
+        self.done_hint = muted_label("点方框可恢复")
+        hrow2.addWidget(self.done_hint)
+        v.addLayout(hrow2)
+        self.done_host = QWidget()
+        self.done_box = QVBoxLayout(self.done_host)
+        self.done_box.setContentsMargins(0, 0, 0, 0)
+        self.done_box.setSpacing(0)
+        v.addWidget(self.done_host)
+
+        # 底部删除条
+        self.del_bar = QWidget()
+        dl = QHBoxLayout(self.del_bar)
+        dl.setContentsMargins(12, 6, 8, 6)
+        dl.setSpacing(8)
+        self.del_lbl = QLabel("已选 0 条")
+        self.del_lbl.setStyleSheet("color: #9B2F2F; font-size: 12px; font-weight: 600;")
+        dl.addWidget(self.del_lbl, 1)
+        self.del_btn = QPushButton("删除")
+        self.del_btn.setCursor(Qt.PointingHandCursor)
+        self.del_btn.setStyleSheet(
+            "QPushButton { background: #D64545; color: white; border: none; border-radius: 14px;"
+            " padding: 6px 14px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:disabled { background: #D9B4B4; }"
+        )
+        self.del_btn.clicked.connect(self._confirm_delete)
+        dl.addWidget(self.del_btn)
+        self.del_bar.setStyleSheet("QWidget { background: transparent; border: 1px solid #F0C2C2; border-radius: 14px; }")
+        self.del_bar.hide()
+        v.addWidget(self.del_bar)
+        v.addStretch(1)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(200)
+        self._timer.timeout.connect(self._tick)
+        self.store.changed.connect(self._on_store)
+        self.refresh(force=True)
+
+    # ---------- 待办清单 ----------
+    def _add_plan(self):
+        text = self.plan_input.text().strip()
+        if not text:
+            return
+        self.store.add_plan(text)
+        self.plan_input.clear()
+
+    def _clear_box(self, box: QVBoxLayout):
+        while box.count():
+            item = box.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _rebuild_plans(self):
+        self._clear_box(self.undone_box)
+        self._clear_box(self.done_box)
+        plans = self.store.data.get("plans") or []
+        undone = [p for p in plans if not p.get("done")]
+        done = [p for p in plans if p.get("done")]
+        self.undone_count.setText(str(len(undone)))
+        self.done_count.setText(str(len(done)))
+        if undone:
+            for p in undone:
+                row = PlanRow(p, self.pal, self._select_mode, p.get("id") in self._selected)
+                row.clicked.connect(self._on_row_clicked)
+                row.long_pressed.connect(self._on_row_long)
+                self.undone_box.addWidget(row)
+        else:
+            self.undone_box.addWidget(muted_label("还没有待办，写一条吧"))
+        if done:
+            for p in done:
+                row = PlanRow(p, self.pal, self._select_mode, p.get("id") in self._selected)
+                row.clicked.connect(self._on_row_clicked)
+                row.long_pressed.connect(self._on_row_long)
+                self.done_box.addWidget(row)
+        else:
+            self.done_box.addWidget(muted_label("划掉的待办会出现在这里"))
+        self._sync_select_ui()
+
+    def _sync_select_ui(self):
+        n = len(self._selected)
+        self.select_bar.setVisible(self._select_mode)
+        self.del_bar.setVisible(self._select_mode)
+        self.select_lbl.setText(f"已选 {n} 条")
+        self.del_lbl.setText(f"已选 {n} 条")
+        self.del_btn.setText(f"删除（{n}）")
+        self.del_btn.setEnabled(n > 0)
+        self.plan_hint.setVisible(not self._select_mode)
+        self.done_hint.setVisible(not self._select_mode)
+        self.plan_input.setEnabled(not self._select_mode)
+
+    def _on_row_clicked(self, pid: str):
+        if self._select_mode:
+            if pid in self._selected:
+                self._selected.discard(pid)
+            else:
+                self._selected.add(pid)
+            self._rebuild_plans()
+        else:
+            self.store.toggle_plan(pid)
+
+    def _on_row_long(self, pid: str):
+        if not self._select_mode:
+            self._select_mode = True
+            self._selected = {pid}
+        else:
+            self._selected.add(pid)
+        self._rebuild_plans()
+
+    def _select_all(self):
+        self._selected = {str(p.get("id")) for p in (self.store.data.get("plans") or [])}
+        self._rebuild_plans()
+
+    def _exit_select(self):
+        self._select_mode = False
+        self._selected = set()
+        self._plan_sig = None
+        self._rebuild_plans()
+
+    def _confirm_delete(self):
+        selected = [p for p in (self.store.data.get("plans") or []) if p.get("id") in self._selected]
+        if not selected:
+            return
+        names = "、".join(f"「{p.get('text', '')}」" for p in selected[:8])
+        more = "" if len(selected) <= 8 else f" 等 {len(selected)} 条"
+        box = QMessageBox(self.window())
+        box.setWindowTitle("删除待办")
+        box.setText(f"删除选中的 {len(selected)} 条待办？\n{names}{more}\n删除后无法恢复。")
+        box.setIcon(QMessageBox.Question)
+        yes = box.addButton("删除", QMessageBox.DestructiveRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is yes:
+            self.store.delete_plans(self._selected)
+
+    # ---------- 刷新 ----------
+    def _on_store(self):
+        self.refresh()
+
+    def refresh(self, force: bool = False):
         d = self.store.data
+        plan_sig = json.dumps(d.get("plans") or [], sort_keys=True, ensure_ascii=False)
+        if force or plan_sig != self._plan_sig:
+            self._plan_sig = plan_sig
+            # 已删除的条目从选中集合里移除
+            alive = {str(p.get("id")) for p in (d.get("plans") or [])}
+            self._selected = {i for i in self._selected if i in alive}
+            if not self._selected and self._select_mode and not force:
+                # 删除完成：退出多选
+                self._select_mode = False
+            self._rebuild_plans()
         sig = "|".join([
             str(d.get("cd_id") or ""),
             "1" if d.get("cd_running") else "0",
@@ -1813,18 +2549,19 @@ class ClockPage(QScrollArea):
         else:
             self._timer.stop()
 
+    # ---------- 待办番茄钟 ----------
     def _clear_cd_box(self):
         self.cd_time_lbl = None
         self.cd_bar = None
         self.cd_pause_btn = None
         self.cd_detail_lbl = None
-        while self.cd_box.count():
-            item = self.cd_box.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
+        self._clear_box(self.cd_box)
+
+    def _todo_detail(self, todo: dict) -> str:
+        if todo.get("mode") == "deadline":
+            ts = int(todo.get("deadline_at") or 0)
+            return f"截至 {target_datetime_text(ts)}" if ts > 0 else "未设置截止时刻"
+        return f"时长 {_fmt_remaining(int(todo.get('duration_sec') or 0) * 1000)}"
 
     def _rebuild_cd(self):
         self._clear_cd_box()
@@ -1837,44 +2574,39 @@ class ClockPage(QScrollArea):
             lab.setStyleSheet(f"color: {self.pal['accent']}; font-size: 13px; font-weight: 700;")
             lab.setWordWrap(True)
             self.cd_box.addWidget(lab)
-        todos = d.get("todos") or []
+        row, h = hrow()
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        title = QLabel("待办番茄钟")
+        title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        info.addWidget(title)
+        info.addWidget(muted_label("未开始 · 同一时刻只跑一个"))
+        h.addLayout(info, 1)
+        start = primary("开始")
+        start.clicked.connect(self._pick_tomato)
+        h.addWidget(start)
+        self.cd_box.addWidget(row)
+
+    def _pick_tomato(self):
+        todos = self.store.data.get("todos") or []
         if not todos:
-            self.cd_box.addWidget(muted_label("还没有待办。点下面「新建待办」，设置一段时长或一个截止时刻。"))
+            self._add_todo()
+            return
+        menu = QMenu(self)
         now = time.time()
         for todo in todos:
-            row, h = hrow()
-            info = QVBoxLayout()
-            info.setSpacing(2)
-            nm = QLabel(str(todo.get("name") or "待办"))
-            nm.setStyleSheet("font-size: 14px; font-weight: 700;")
-            nm.setWordWrap(True)
-            info.addWidget(nm)
-            if todo.get("mode") == "deadline":
-                ts = int(todo.get("deadline_at") or 0)
-                left = ts - now
-                if left <= 0:
-                    detail = f"截止 {target_datetime_text(ts)} · 已过期"
-                else:
-                    detail = f"截止 {target_datetime_text(ts)} · 还剩 {_fmt_remaining(int(left * 1000))}"
-            else:
-                detail = f"时长 {_fmt_remaining(int(todo.get('duration_sec') or 0) * 1000)}"
-            info.addWidget(muted_label(detail))
-            h.addLayout(info, 1)
-            expired = todo.get("mode") == "deadline" and int(todo.get("deadline_at") or 0) <= now
-            start = primary("开始")
-            start.setEnabled(not expired)
-            start.clicked.connect(lambda checked=False, t=dict(todo): self._start_todo(t))
-            h.addWidget(start)
-            delb = ghost("删除")
-            delb.clicked.connect(lambda checked=False, tid=todo.get("id"): self._delete_todo(tid))
-            h.addWidget(delb)
-            self.cd_box.addWidget(row)
-        addrow, ah = hrow()
-        addb = chip("＋ 新建待办")
-        addb.setFixedHeight(34)
-        addb.clicked.connect(self._add_todo)
-        ah.addWidget(addb)
-        self.cd_box.addWidget(addrow)
+            detail = self._todo_detail(todo)
+            if todo.get("mode") == "deadline" and int(todo.get("deadline_at") or 0) <= now:
+                detail = "已过期"
+            act = menu.addAction(f"{todo.get('name', '待办')} · {detail}")
+            act.triggered.connect(lambda checked=False, t=dict(todo): self._start_todo(t))
+        menu.addSeparator()
+        menu.addAction("＋ 新建番茄钟").triggered.connect(self._add_todo)
+        btn = self.sender()
+        if isinstance(btn, QWidget):
+            menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+        else:
+            menu.exec(self.mapToGlobal(self.rect().center()))
 
     def _build_active(self, d: dict):
         name = str(d.get("cd_name") or "待办")
@@ -1909,7 +2641,6 @@ class ClockPage(QScrollArea):
         h.addStretch(1)
         self.cd_box.addWidget(row)
 
-    # ---------- 倒计时驱动 ----------
     def _tick(self):
         d = self.store.data
         if not d.get("cd_id"):
@@ -1947,15 +2678,14 @@ class ClockPage(QScrollArea):
         tray = getattr(win, "tray", None) if win is not None else None
         if tray is not None:
             try:
-                tray.showMessage("待办倒计时结束", f"⏰ 「{name}」倒计时结束", 8000)
+                tray.showMessage("待办番茄钟结束", f"⏰ 「{name}」倒计时结束", 8000)
             except Exception:
                 pass
 
-    # ---------- 待办操作 ----------
     def _start_todo(self, todo: dict):
         ok, msg = self.store.cd_start(todo)
         if not ok:
-            QMessageBox.information(self.window(), "无法开始倒计时", msg)
+            QMessageBox.information(self.window(), "无法开始番茄钟", msg)
             return
         self._finished_text = ""
 
@@ -1968,7 +2698,7 @@ class ClockPage(QScrollArea):
     def _end_cd(self):
         name = str(self.store.data.get("cd_name") or "待办")
         box = QMessageBox(self.window())
-        box.setWindowTitle("结束倒计时")
+        box.setWindowTitle("结束番茄钟")
         box.setText(f"确定结束「{name}」的倒计时吗？")
         box.setIcon(QMessageBox.Question)
         yes = box.addButton("结束", QMessageBox.DestructiveRole)
@@ -1977,23 +2707,22 @@ class ClockPage(QScrollArea):
         if box.clickedButton() is yes:
             self.store.cd_stop()
 
-    def _delete_todo(self, tid):
-        if tid:
-            self.store.delete_todo(tid)
-
     def _add_todo(self):
         dlg = AddTodoDialog(self.window(), self.pal)
         if dlg.exec() and dlg.result:
             r = dlg.result
-            self.store.add_todo(r["name"], r["mode"], r["duration_sec"], r["deadline_at"])
+            todo = self.store.add_todo(r["name"], r["mode"], r["duration_sec"], r["deadline_at"])
+            # 新建后直接开始这个番茄钟
+            self._start_todo(todo)
 
 
 # --------------------------------------------------------------------------- main window
 class MainWindow(QWidget):
-    def __init__(self, store: Store, overlay):
+    def __init__(self, store: Store, overlay, monitor=None):
         super().__init__()
         self.store = store
         self.overlay = overlay
+        self.usage_monitor = monitor
         self.pal = make_palette(store.data.get("app_bg", "#F4F1EA"))
         self.setObjectName("root")
         self.setWindowTitle("自律岛")
@@ -2024,21 +2753,18 @@ class MainWindow(QWidget):
         self.overlay_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.overlay_btn.clicked.connect(self._toggle_overlay)
         hv.addWidget(self.overlay_btn)
-        self.bg_btn = ghost("底色")
-        self.bg_btn.setFixedHeight(32)
-        self.bg_btn.setToolTip("修改主界面背景色")
-        self.bg_btn.clicked.connect(self._pick_app_bg)
-        hv.addWidget(self.bg_btn)
         root.addWidget(header)
 
         # Pages
         self.stack = QStackedWidget()
         self.island_page = IslandPage(store, overlay, self.pal)
         self.checkin_page = CheckinPage(store, self.pal)
-        self.clock_page = ClockPage(store, self.pal)
+        self.plan_page = PlanPage(store, self.pal)
+        self.clock_page = ClockPage(store, self.pal, self.usage_monitor)
         self.appearance_page = AppearancePage(store, self.pal)
         self.stack.addWidget(self.island_page)
         self.stack.addWidget(self.checkin_page)
+        self.stack.addWidget(self.plan_page)
         self.stack.addWidget(self.clock_page)
         self.stack.addWidget(self.appearance_page)
         root.addWidget(self.stack, 1)
@@ -2052,7 +2778,7 @@ class MainWindow(QWidget):
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_btns = []
-        for i, label in enumerate(["岛", "打卡", "时钟", "外观"]):
+        for i, label in enumerate(["岛", "打卡", "待办", "时钟", "外观"]):
             b = QPushButton(label)
             b.setProperty("kind", "nav")
             b.setCheckable(True)
@@ -2074,14 +2800,9 @@ class MainWindow(QWidget):
         self.pal.clear()
         self.pal.update(make_palette(self.store.data.get("app_bg", "#F4F1EA")))
         self.setStyleSheet(build_qss(self.pal))
-        for w in (self.island_page, self.checkin_page, self.clock_page, self.appearance_page,
+        for w in (self.island_page, self.checkin_page, self.plan_page, self.clock_page, self.appearance_page,
                   self.island_page.stage, self.appearance_page.preview, self.clock_page.preview):
             w.update()
-
-    def _pick_app_bg(self):
-        col = QColorDialog.getColor(QColor(self.store.data.get("app_bg", "#F4F1EA")), self, "选择主界面背景色")
-        if col.isValid():
-            self.store.update(app_bg=col.name())
 
     def _switch_tab(self, idx: int):
         self.stack.setCurrentIndex(idx)
@@ -2092,6 +2813,8 @@ class MainWindow(QWidget):
         elif idx == 1:
             self.checkin_page.refresh(force=True)
         elif idx == 2:
+            self.plan_page.refresh()
+        elif idx == 3:
             self.clock_page.refresh()
         else:
             self.appearance_page.refresh()
@@ -2118,10 +2841,12 @@ class MainWindow(QWidget):
         if self.store.data.get("app_bg") != self.pal.get("bg"):
             self._apply_theme()
             self.checkin_page.pal = self.pal
+            self.plan_page.pal = self.pal
             self.clock_page.pal = self.pal
             self.appearance_page.pal = self.pal
             self.island_page.pal = self.pal
             self.island_page.refresh()
+            self.plan_page.refresh(force=True)
             self.appearance_page.refresh()
             self.clock_page.refresh(force=True)
         self.island_page.refresh()

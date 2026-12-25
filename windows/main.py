@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from overlay import OverlayWindow
 from settings_window import MainWindow
 from store import Store
+from usage_monitor import UsageMonitor
 
 
 def _base_dir() -> str:
@@ -37,7 +38,8 @@ def main():
 
     store = Store()
     overlay = OverlayWindow(store)
-    win = MainWindow(store, overlay)
+    monitor = UsageMonitor(store)
+    win = MainWindow(store, overlay, monitor)
 
     # 托盘
     tray = QSystemTrayIcon(icon, app)
@@ -60,6 +62,7 @@ def main():
         win.set_overlay_visible(want)
 
     def quit_app():
+        monitor.stop()
         tray.hide()
         overlay.hide()
         app.quit()

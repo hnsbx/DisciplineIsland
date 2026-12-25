@@ -10,6 +10,10 @@ import java.io.File
 object PhotoStore {
     private const val DIR = "overlay_photos"
 
+    /** Photo slots: the overlay picture and the big-clock background each keep their own files. */
+    const val PREFIX_OVERLAY = "overlay_photo_"
+    const val PREFIX_CLOCK = "clock_photo_"
+
     fun load(path: String?, maxPx: Int = 720): Bitmap? {
         if (path.isNullOrBlank()) return null
         val file = File(path)
@@ -28,14 +32,20 @@ object PhotoStore {
         }
     }
 
-    /** Copies the picked image into app files so it never depends on a temporary URI grant. */
-    fun copyFromUri(context: Context, uri: Uri): String? {
+    /**
+     * Copies the picked image into app files so it never depends on a temporary URI grant.
+     * Only older files of the same [prefix] are removed, so the overlay picture and the clock
+     * background never delete each other (they used to share one folder and wipe everything).
+     */
+    fun copyFromUri(context: Context, uri: Uri, prefix: String = PREFIX_OVERLAY): String? {
         return try {
             val dir = File(context.filesDir, DIR).apply { mkdirs() }
-            val dest = File(dir, "overlay_photo_${System.currentTimeMillis()}.jpg")
+            val dest = File(dir, prefix + System.currentTimeMillis() + ".jpg")
             val input = context.contentResolver.openInputStream(uri) ?: return null
             input.use { src -> dest.outputStream().use { out -> src.copyTo(out) } }
-            dir.listFiles()?.forEach { if (it.name != dest.name) it.delete() }
+            dir.listFiles()?.forEach {
+                if (it.name != dest.name && it.name.startsWith(prefix)) it.delete()
+            }
             dest.absolutePath
         } catch (e: Exception) {
             null

@@ -63,9 +63,9 @@ def build_texts(data: dict, store, now: dt.datetime | None = None):
             lines.append("还没有打卡任务")
 
     if not lines:
-        lines = ["自律岛"]
+        lines = ["点击输入文字"]
     if not parts:
-        parts = ["自律岛"]
+        parts = ["点击输入文字"]
 
     # 圆点形态：只显示一个最关键的值
     dot = "岛"

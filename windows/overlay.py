@@ -125,10 +125,42 @@ class OverlayWindow(QWidget):
         p.setRenderHint(QPainter.TextAntialiasing, True)
         rect = QRectF(0, 0, self.width(), self.height())
         d = self.store.data
+        if d.get("usage_alert_active"):
+            self._paint_alert(p, rect)
+            p.end()
+            return
         paint_island(p, rect, d, self.store, collapsed=bool(d.get("collapsed")),
                      show_border=True, scale=1.0)
         self._paint_handle(p, rect)
         p.end()
+
+    def _paint_alert(self, p: QPainter, rect: QRectF):
+        """使用提醒到点：四种形态统一变成深红底 + 白字「时间到」。点一下解除。"""
+        d = self.store.data
+        form = d.get("form", "card")
+        if form in ("dot", "capsule") or d.get("collapsed"):
+            r = rect.height() / 2.0
+        else:
+            r = min(24.0, float(d.get("radius") or 18))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#7A1212"))
+        p.drawRoundedRect(rect, r, r)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor("#560B0B"), 1.0))
+        p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), r, r)
+        if form == "dot" or d.get("collapsed"):
+            px = max(8.0, rect.height() * 0.26)
+        elif form == "capsule":
+            px = max(11.0, min(22.0, rect.height() * 0.38))
+        else:
+            px = max(15.0, min(34.0, rect.height() * 0.34))
+        px = min(px, max(8.0, rect.width() * 0.84 / 3.0))
+        f = QFont("Microsoft YaHei UI")
+        f.setBold(True)
+        f.setPixelSize(int(px))
+        p.setFont(f)
+        p.setPen(QColor("#FFFFFF"))
+        p.drawText(rect, Qt.AlignCenter, "时间到")
 
     def _handle_center(self) -> QPointF:
         return QPointF(self.width() - 19, 19)
@@ -216,6 +248,11 @@ class OverlayWindow(QWidget):
 
     # ------------------------------------------------------------------ mouse
     def mousePressEvent(self, e):
+        if self.store.data.get("usage_alert_active"):
+            # 「时间到」深红状态：轻点一下解除提醒
+            if e.button() == Qt.LeftButton:
+                self.store.update(usage_alert_active=False)
+            return
         if e.button() == Qt.LeftButton:
             pos = e.position()
             if self._hit_handle(pos):
@@ -289,7 +326,7 @@ class OverlayWindow(QWidget):
             super().mouseReleaseEvent(e)
 
     def mouseDoubleClickEvent(self, e):
-        if e.button() != Qt.LeftButton:
+        if e.button() != Qt.LeftButton or self.store.data.get("usage_alert_active"):
             return
         d = self.store.data
         if d.get("locked") or d.get("form") == "dot":

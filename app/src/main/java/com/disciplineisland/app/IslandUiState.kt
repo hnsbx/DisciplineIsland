@@ -76,9 +76,40 @@ class IslandUiState(val prefs: SharedPreferences) {
 
     val tasks = mutableStateListOf<TaskItem>()
 
+    /** 待办页清单：未完成在前、已完成在后，由 PlanTab 按 done 过滤后分别展示。 */
+    val plans = mutableStateListOf<PlanItem>()
+
     init {
         tasks.addAll(TaskStore.load(prefs))
+        plans.addAll(PlanStore.load(prefs))
         ensureDailyQuote()
+    }
+
+    fun addPlan(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        plans.add(0, PlanItem(PlanStore.newId(), t, done = false))
+        PlanStore.save(prefs, plans)
+    }
+
+    fun togglePlan(id: String) {
+        val i = plans.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val updated = plans[i].copy(done = !plans[i].done)
+        plans.removeAt(i)
+        if (updated.done) {
+            val firstDone = plans.indexOfFirst { it.done }.let { if (it < 0) plans.size else it }
+            plans.add(firstDone, updated)
+        } else {
+            plans.add(0, updated)
+        }
+        PlanStore.save(prefs, plans)
+    }
+
+    fun deletePlans(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        plans.removeAll { it.id in ids }
+        PlanStore.save(prefs, plans)
     }
 
     fun updateAppBg(v: Int) {

@@ -89,6 +89,18 @@ object IslandPrefs {
     const val KEY_CD_RUNNING = "cd_running"
     const val DEFAULT_CLOCK_BG = 0xFF0D1613.toInt()
 
+    // 待办页：待办清单（未完成 / 已完成）
+    const val KEY_PLANS = "plan_items"
+
+    // 时钟页：屏幕使用提醒（今日额度 / 倒计时两种模式）
+    const val KEY_REMIND_ON = "usage_remind_on"
+    const val KEY_REMIND_MODE = "usage_remind_mode"          // "quota" / "countdown"
+    const val KEY_REMIND_MINUTES = "usage_remind_minutes"    // 额度时长 = 提醒时长（分钟）
+    const val KEY_REMIND_VIBRATE = "usage_remind_vibrate"
+    const val KEY_REMIND_CD_END = "usage_remind_cd_end"      // 倒计时模式的结束时刻（ms），0 = 未开始
+    const val KEY_QUOTA_ALERT_DAY = "usage_quota_alert_day"  // 今日额度已提醒过的日期
+    const val KEY_ALERT_ACTIVE = "usage_alert_active"        // 悬浮窗深红「时间到」状态
+
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 }
@@ -406,7 +418,7 @@ object DisplayFormat {
         if (prefs.getBoolean(IslandPrefs.KEY_SHOW_CHECKIN, false)) {
             parts.add(checkinText(prefs))
         }
-        return if (parts.isEmpty()) "自律岛" else parts.joinToString(" · ")
+        return if (parts.isEmpty()) "点击输入文字" else parts.joinToString(" · ")
     }
 
     /** One compact value for the dot form, picking the most informative module. */

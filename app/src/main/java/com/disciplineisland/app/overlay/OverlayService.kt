@@ -73,6 +73,16 @@ class OverlayService : Service() {
         syncTicker()
     }
 
+    private var lastQuotaCheck = 0L
+
+    /** Checks the screen-usage reminder once a second (usage stats itself at most every 15 s). */
+    private val reminderTicker = object : Runnable {
+        override fun run() {
+            checkReminder()
+            handler.postDelayed(this, 1000L)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -87,6 +97,68 @@ class OverlayService : Service() {
             }
         }
         IslandPrefs.prefs(this).registerOnSharedPreferenceChangeListener(settingsListener)
+        handler.postDelayed(reminderTicker, 1200L)
+    }
+
+    /**
+     * Screen-usage reminder: 今日额度 (fired once per day when today's usage reaches the quota)
+     * and 倒计时 (fired when the chosen duration ends). Firing turns the overlay deep red with 「时间到」.
+     */
+    private fun checkReminder() {
+        val prefs = IslandPrefs.prefs(this)
+        if (!prefs.getBoolean(IslandPrefs.KEY_REMIND_ON, false)) return
+        if (prefs.getBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)) return
+        val mode = prefs.getString(IslandPrefs.KEY_REMIND_MODE, "quota") ?: "quota"
+        val now = System.currentTimeMillis()
+        val minutes = prefs.getInt(IslandPrefs.KEY_REMIND_MINUTES, 60).coerceIn(1, 600)
+        if (mode == "countdown") {
+            val end = prefs.getLong(IslandPrefs.KEY_REMIND_CD_END, 0L)
+            if (end > 0L && now >= end) {
+                prefs.edit()
+                    .putLong(IslandPrefs.KEY_REMIND_CD_END, 0L)
+                    .putBoolean(IslandPrefs.KEY_REMIND_ON, false)
+                    .putBoolean(IslandPrefs.KEY_ALERT_ACTIVE, true)
+                    .apply()
+                vibrateReminder(prefs)
+            }
+            return
+        }
+        val today = TaskStore.today()
+        if (prefs.getString(IslandPrefs.KEY_QUOTA_ALERT_DAY, "") == today) return
+        if (now - lastQuotaCheck < 15_000L) return
+        lastQuotaCheck = now
+        if (!com.disciplineisland.app.UsageStore.granted(this)) return
+        val used = com.disciplineisland.app.UsageStore.todayTotal(this, now)
+        if (used >= minutes * 60_000L) {
+            prefs.edit()
+                .putString(IslandPrefs.KEY_QUOTA_ALERT_DAY, today)
+                .putBoolean(IslandPrefs.KEY_ALERT_ACTIVE, true)
+                .apply()
+            vibrateReminder(prefs)
+        }
+    }
+
+    private fun vibrateReminder(prefs: SharedPreferences) {
+        if (!prefs.getBoolean(IslandPrefs.KEY_REMIND_VIBRATE, true)) return
+        try {
+            val pattern = longArrayOf(0L, 600L, 200L, 600L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager
+                vm?.defaultVibrator?.vibrate(android.os.VibrationEffect.createWaveform(pattern, -1))
+            } else {
+                @Suppress("DEPRECATION")
+                val v = getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+                if (v != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        v.vibrate(android.os.VibrationEffect.createWaveform(pattern, -1))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        v.vibrate(pattern, -1)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -344,6 +416,12 @@ class OverlayService : Service() {
         }
         root.visibility = View.VISIBLE
 
+        // Reminder fired: every form turns deep red with 「时间到」 until tapped.
+        if (prefs.getBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)) {
+            showAlertState(root, prefs)
+            return
+        }
+
         val bg = prefs.getInt(IslandPrefs.KEY_BG, 0xFF20272B.toInt())
         val text = prefs.getInt(IslandPrefs.KEY_TEXT, Color.WHITE)
         val alpha = prefs.getFloat(IslandPrefs.KEY_ALPHA, 0.90f).coerceIn(0.05f, 1f)
@@ -445,6 +523,37 @@ class OverlayService : Service() {
         }
     }
 
+    /** Deep-red 「时间到」 state shared by all four forms. Tapping the window dismisses it. */
+    private fun showAlertState(root: FrameLayout, prefs: SharedPreferences) {
+        val form = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
+        val radiusPx = when {
+            collapsed || form == IslandPrefs.FORM_DOT -> dp(120).toFloat()
+            form == IslandPrefs.FORM_CAPSULE -> dp(120).toFloat()
+            else -> dpF(prefs.getFloat(IslandPrefs.KEY_RADIUS, 18f).coerceIn(0f, 40f))
+        }
+        root.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(Color.rgb(0x7A, 0x12, 0x12))
+            setStroke(dp(1).coerceAtLeast(1), Color.rgb(0x56, 0x0B, 0x0B))
+        }
+        handleBox?.visibility = View.GONE
+        content?.visibility = View.GONE
+        capsuleView?.visibility = View.GONE
+        artView?.visibility = View.GONE
+        dotView?.visibility = View.VISIBLE
+        dotView?.apply {
+            setTextColor(Color.WHITE)
+            this.typeface = android.graphics.Typeface.DEFAULT_BOLD
+            textSize = when {
+                collapsed || form == IslandPrefs.FORM_DOT -> 12f
+                form == IslandPrefs.FORM_CAPSULE -> 16f
+                else -> 24f
+            }
+            text = "时间到"
+        }
+    }
+
     private fun styleTextViews(color: Int, size: Float, typeface: android.graphics.Typeface) {
         listOf(clockView, textView, countdownView, checkinView).forEach { tv ->
             tv?.apply {
@@ -503,11 +612,11 @@ class OverlayService : Service() {
             }
         }
 
-        // Nothing selected yet: show the app name so the floating window never looks empty.
+        // Nothing selected yet: show the placeholder prompt so the floating window never looks empty.
         if (!showClock && !hasCustom && !showCountdown && !showCheckin) {
             textView?.apply {
                 visibility = View.VISIBLE
-                text = "自律岛"
+                text = "点击输入文字"
             }
         }
         capsuleView?.text = DisplayFormat.capsuleText(prefs)
@@ -517,6 +626,7 @@ class OverlayService : Service() {
     /** Text that changes with time: clock, countdown and the single-value forms. */
     private fun refreshDynamicText() {
         val prefs = IslandPrefs.prefs(this)
+        if (prefs.getBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)) return
         val now = System.currentTimeMillis()
         val form = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
         if (collapsed || form == IslandPrefs.FORM_DOT) {
@@ -592,6 +702,13 @@ class OverlayService : Service() {
         var moved = false
         view.setOnTouchListener { v, event ->
             val prefs = IslandPrefs.prefs(this)
+            // 「时间到」深红状态：轻点一下即解除提醒，不做拖动或折叠。
+            if (prefs.getBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)) {
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    prefs.edit().putBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false).apply()
+                }
+                return@setOnTouchListener true
+            }
             if (prefs.getBoolean(IslandPrefs.KEY_LOCKED, false)) return@setOnTouchListener true
             val form = prefs.getString(IslandPrefs.KEY_FORM, IslandPrefs.FORM_CARD) ?: IslandPrefs.FORM_CARD
             val isDot = collapsed || form == IslandPrefs.FORM_DOT
@@ -703,6 +820,7 @@ class OverlayService : Service() {
         OverlayState.running = false
         handler.removeCallbacks(ticker)
         handler.removeCallbacks(resumeRunnable)
+        handler.removeCallbacks(reminderTicker)
         if (::settingsListener.isInitialized) {
             IslandPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(settingsListener)
         }

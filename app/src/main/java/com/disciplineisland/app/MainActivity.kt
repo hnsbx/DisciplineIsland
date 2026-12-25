@@ -14,6 +14,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,6 +23,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +33,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -98,6 +102,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -264,7 +269,6 @@ private fun IslandTheme(content: @Composable () -> Unit) {
 private fun IslandApp(prefs: android.content.SharedPreferences, onToggleOverlay: (Boolean) -> Unit) {
     val state = remember { IslandUiState(prefs) }
     var tab by remember { mutableIntStateOf(0) }
-    var showAppBgPicker by remember { mutableStateOf(false) }
 
     val palette = remember(state.appBg) { islandColorsFor(state.appBg) }
     if (IslandPalette.colors != palette) IslandPalette.colors = palette
@@ -285,78 +289,79 @@ private fun IslandApp(prefs: android.content.SharedPreferences, onToggleOverlay:
     Scaffold(
         containerColor = PageBg,
         bottomBar = {
-            NavigationBar(containerColor = CardBg, tonalElevation = 0.dp) {
-                NavigationBarItem(
-                    selected = tab == 0,
-                    onClick = { tab = 0 },
-                    icon = { Icon(Icons.Default.Layers, contentDescription = null) },
-                    label = { Text("岛") },
-                    colors = navColors()
-                )
-                NavigationBarItem(
-                    selected = tab == 1,
-                    onClick = { tab = 1 },
-                    icon = { Icon(Icons.Default.CheckCircle, contentDescription = null) },
-                    label = { Text("打卡") },
-                    colors = navColors()
-                )
-                NavigationBarItem(
-                    selected = tab == 2,
-                    onClick = { tab = 2 },
-                    icon = { Icon(Icons.Default.AccessTime, contentDescription = null) },
-                    label = { Text("时钟") },
-                    colors = navColors()
-                )
-                NavigationBarItem(
-                    selected = tab == 3,
-                    onClick = { tab = 3 },
-                    icon = { Icon(Icons.Default.Palette, contentDescription = null) },
-                    label = { Text("外观") },
-                    colors = navColors()
-                )
+            // 五个页签：选中的放大 1.16×，其余等比缩小到 0.86×（约 200ms 缓动）
+            Surface(color = CardBg, tonalElevation = 0.dp) {
+                Row(
+                    Modifier.fillMaxWidth().height(70.dp).padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    NavTab("岛", Icons.Default.Layers, tab == 0, Modifier.weight(1f)) { tab = 0 }
+                    NavTab("打卡", Icons.Default.CheckCircle, tab == 1, Modifier.weight(1f)) { tab = 1 }
+                    NavTab("待办", Icons.Default.Checklist, tab == 2, Modifier.weight(1f)) { tab = 2 }
+                    NavTab("时钟", Icons.Default.AccessTime, tab == 3, Modifier.weight(1f)) { tab = 3 }
+                    NavTab("外观", Icons.Default.Palette, tab == 4, Modifier.weight(1f)) { tab = 4 }
+                }
             }
         }
     ) { inner ->
         Box(Modifier.padding(inner).fillMaxSize()) {
             when (tab) {
-                0 -> IslandTab(state, onToggleOverlay, onGoAppearance = { tab = 3 })
+                0 -> IslandTab(state, onToggleOverlay, onGoAppearance = { tab = 4 })
                 1 -> CheckinTab(state)
-                2 -> ClockTab(state)
+                2 -> PlanTab(state)
+                3 -> ClockTab(state)
                 else -> AppearanceTab(state)
-            }
-            // 不起眼的小按钮：自定义应用背景色
-            Box(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 12.dp, end = 12.dp)
-                    .size(30.dp)
-                    .clip(CircleShape)
-                    .background(CardBg.copy(alpha = 0.82f))
-                    .border(0.5.dp, OutlineSoft, CircleShape)
-                    .clickable { showAppBgPicker = true },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Default.Palette,
-                    contentDescription = "自定义应用背景色",
-                    tint = SubtleText.copy(alpha = 0.78f),
-                    modifier = Modifier.size(15.dp)
-                )
             }
         }
     }
+}
 
-    if (showAppBgPicker) {
-        ColorPickerDialog(
-            title = "应用背景色",
-            initial = state.appBg,
-            presets = AppBgPresets,
-            onDismiss = { showAppBgPicker = false },
-            onConfirm = {
-                state.updateAppBg(it)
-                showAppBgPicker = false
+@Composable
+private fun NavTab(label: String, icon: ImageVector, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1.16f else 0.86f,
+        animationSpec = tween(durationMillis = 200),
+        label = "navScale"
+    )
+    val interaction = remember { MutableInteractionSource() }
+    Column(
+        modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(interactionSource = interaction, indication = null) { onClick() },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.graphicsLayer {
+                scaleX = scale
+                scaleY = scale
             }
-        )
+        ) {
+            Box(
+                Modifier
+                    .size(width = 42.dp, height = 26.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (selected) AccentDark else Color.Transparent),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = label,
+                    tint = if (selected) Accent else SubtleText,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+            Text(
+                label,
+                color = if (selected) Accent else SubtleText,
+                fontSize = 10.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -424,8 +429,6 @@ private fun IslandTab(state: IslandUiState, onToggleOverlay: (Boolean) -> Unit, 
                     }
                 }
             }
-            // 给右上角的应用背景色小按钮留出位置
-            Spacer(Modifier.width(30.dp))
         }
 
         // Stage: drag the island to set its real position, tap it to edit text.
@@ -520,7 +523,7 @@ private fun IslandTab(state: IslandUiState, onToggleOverlay: (Boolean) -> Unit, 
             }
         }
 
-        Text("自律岛 · 版本 0.6.0", color = SubtleText, style = MaterialTheme.typography.labelSmall)
+        Text("自律岛 · 版本 0.7.0", color = SubtleText, style = MaterialTheme.typography.labelSmall)
     }
 
     if (editDialog) {
@@ -823,7 +826,7 @@ private fun previewLines(state: IslandUiState, now: Long): List<String> {
             val done = state.tasks.count { TaskStore.isTaskDone(it) }
             add("今日打卡 $done/${state.tasks.size}")
         }
-        if (isEmpty()) add("自律岛")
+        if (isEmpty()) add("点击输入文字")
     }
     return lines
 }
@@ -1511,7 +1514,7 @@ private fun AppearanceTab(state: IslandUiState) {
     val photo = remember(state.photoPath) { PhotoStore.load(state.photoPath, 640) }
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            val path = PhotoStore.copyFromUri(context, uri)
+            val path = PhotoStore.copyFromUri(context, uri, PhotoStore.PREFIX_OVERLAY)
             if (path != null) {
                 state.updatePhotoPath(path)
                 state.updatePicture(IslandPrefs.PICTURE_PHOTO)
@@ -1526,6 +1529,23 @@ private fun AppearanceTab(state: IslandUiState) {
         Column {
             Text("外观", style = MaterialTheme.typography.headlineLarge, color = OnBg)
             Text("浮窗长什么样，在这里定", color = MutedText, style = MaterialTheme.typography.bodySmall)
+        }
+
+        // App 背景色：原右上角小调色盘，收进外观页顶部（只改 App 界面，不改悬浮窗）
+        Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(24.dp)) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("App 背景色", style = MaterialTheme.typography.titleMedium, color = OnBg)
+                SwatchRow(
+                    colors = AppBgPresets,
+                    selected = state.appBg,
+                    onSelect = { state.updateAppBg(it) },
+                    onCustom = { pickerTarget = 3 }
+                )
+                Text(
+                    "只改变 App 自己的页面底色，不影响悬浮窗，也不改文字颜色。",
+                    color = SubtleText, fontSize = 11.sp, lineHeight = 16.sp
+                )
+            }
         }
 
         AppearancePreview(state)
@@ -1689,17 +1709,30 @@ private fun AppearanceTab(state: IslandUiState) {
             }
         }
 
-        Text("自律岛 · 版本 0.6.0", color = SubtleText, style = MaterialTheme.typography.labelSmall)
+        Text("自律岛 · 版本 0.7.0", color = SubtleText, style = MaterialTheme.typography.labelSmall)
     }
 
     if (pickerTarget != 0) {
-        val initial = if (pickerTarget == 1) state.backgroundColor else state.textColor
+        val initial = when (pickerTarget) {
+            1 -> state.backgroundColor
+            2 -> state.textColor
+            else -> state.appBg
+        }
         ColorPickerDialog(
-            title = if (pickerTarget == 1) "自定义背景色" else "自定义文字色",
+            title = when (pickerTarget) {
+                1 -> "自定义背景色"
+                2 -> "自定义文字色"
+                else -> "自定义 App 背景色"
+            },
             initial = initial,
+            presets = if (pickerTarget == 3) AppBgPresets else emptyList(),
             onDismiss = { pickerTarget = 0 },
             onConfirm = { color ->
-                if (pickerTarget == 1) state.updateBackground(color) else state.updateTextColor(color)
+                when (pickerTarget) {
+                    1 -> state.updateBackground(color)
+                    2 -> state.updateTextColor(color)
+                    else -> state.updateAppBg(color)
+                }
                 pickerTarget = 0
             }
         )

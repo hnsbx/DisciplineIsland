@@ -12,7 +12,7 @@ import uuid
 from PySide6.QtCore import QObject, Signal
 
 APP_NAME = "DisciplineIsland"
-APP_VERSION = "0.6.0-win"
+APP_VERSION = "0.7.0-win"
 
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
 STATE_PATH = os.path.join(APP_DIR, "state.json")
@@ -66,6 +66,17 @@ DEFAULTS = {
     "cd_end_at": 0,
     "cd_left": 0,
     "cd_running": False,
+    # 待办页：待办清单（未完成 / 已完成）
+    "plans": [],
+    # 时钟页：屏幕使用（按天记录的前台应用时长，单位秒）与使用提醒
+    "usage_days": {},
+    "usage_remind_on": False,
+    "usage_remind_mode": "quota",     # quota 今日额度 / countdown 倒计时
+    "usage_remind_minutes": 60,
+    "usage_remind_vibrate": True,
+    "usage_remind_cd_end": 0,         # 倒计时模式结束时刻（ms），0 = 未开始
+    "usage_quota_alert_day": "",      # 今日额度已提醒过的日期
+    "usage_alert_active": False,      # 悬浮窗深红「时间到」状态
 }
 
 FORMS = [("card", "卡片"), ("capsule", "胶囊"), ("sticker", "贴纸"), ("dot", "圆点")]
@@ -90,6 +101,11 @@ SKINS = [
     {"name": "樱粉", "bg": "#33202A", "text": "#FFDDE8", "opacity": 0.95, "font": "Microsoft YaHei UI", "radius": 20},
     {"name": "赛博紫", "bg": "#171131", "text": "#CFC2FF", "opacity": 0.95, "font": "Consolas", "radius": 12},
     {"name": "极简透明", "bg": "#101214", "text": "#F2F2F2", "opacity": 0.55, "font": "Microsoft YaHei UI", "radius": 22},
+]
+
+APP_BG_PRESETS = [
+    "#F4F1EA", "#F2F5F2", "#FAF6EC", "#EEF3FA", "#FBEEF0",
+    "#EDF7EF", "#F3EFFA", "#12161A", "#141C28", "#1D1830", "#1E2A25",
 ]
 
 BG_SWATCHES = [
@@ -161,6 +177,24 @@ class Store(QObject):
             self.data["form_sizes"] = {}
         if not isinstance(self.data.get("todos"), list):
             self.data["todos"] = []
+        if not isinstance(self.data.get("plans"), list):
+            self.data["plans"] = []
+        for p in self.data["plans"]:
+            if not isinstance(p, dict):
+                continue
+            if not p.get("id"):
+                p["id"] = uuid.uuid4().hex[:12]
+            p["text"] = str(p.get("text") or "").strip()
+            p["done"] = bool(p.get("done"))
+        self.data["plans"] = [p for p in self.data["plans"] if isinstance(p, dict) and p["text"]]
+        if not isinstance(self.data.get("usage_days"), dict):
+            self.data["usage_days"] = {}
+        if self.data.get("usage_remind_mode") not in ("quota", "countdown"):
+            self.data["usage_remind_mode"] = "quota"
+        try:
+            self.data["usage_remind_minutes"] = max(1, min(600, int(self.data.get("usage_remind_minutes") or 60)))
+        except Exception:
+            self.data["usage_remind_minutes"] = 60
         try:
             self.data["opacity"] = max(0.2, min(1.0, float(self.data["opacity"])))
             self.data["scrim"] = max(0.0, min(0.85, float(self.data["scrim"])))
@@ -401,6 +435,165 @@ class Store(QObject):
 
     def cd_clear(self):
         self.update(cd_id="", cd_name="", cd_total=0, cd_end_at=0, cd_left=0, cd_running=False)
+
+    # ---------- photos ----------
+    def import_photo(self, src: str, prefix: str = "overlay") -> str:
+        """把选中的图片复制进应用目录（重启后原图被移走也不怕）；同类前缀的旧图会被清掉，
+        悬浮窗图片与时钟背景各用各的前缀，互不删除。"""
+        try:
+            if not src or not os.path.isfile(src):
+                return ""
+            photo_dir = os.path.join(APP_DIR, "photos")
+            os.makedirs(photo_dir, exist_ok=True)
+            ext = os.path.splitext(src)[1].lower() or ".jpg"
+            dest = os.path.join(photo_dir, f"{prefix}_{int(time.time() * 1000)}{ext}")
+            import shutil
+            shutil.copyfile(src, dest)
+            for name in os.listdir(photo_dir):
+                if name.startswith(prefix + "_") and name != os.path.basename(dest):
+                    try:
+                        os.remove(os.path.join(photo_dir, name))
+                    except Exception:
+                        pass
+            return dest
+        except Exception:
+            return src
+
+    # ---------- 待办清单（待办页） ----------
+    def add_plan(self, text: str) -> dict | None:
+        text = (text or "").strip()
+        if not text:
+            return None
+        item = {"id": uuid.uuid4().hex[:12], "text": text, "done": False}
+        plans = list(self.data.get("plans") or [])
+        plans.insert(0, item)
+        self.update(plans=plans)
+        return item
+
+    def toggle_plan(self, pid: str):
+        plans = [dict(p) for p in (self.data.get("plans") or [])]
+        idx = next((i for i, p in enumerate(plans) if p.get("id") == pid), -1)
+        if idx < 0:
+            return
+        item = plans.pop(idx)
+        item["done"] = not bool(item.get("done"))
+        if item["done"]:
+            first_done = next((i for i, p in enumerate(plans) if p.get("done")), len(plans))
+            plans.insert(first_done, item)
+        else:
+            plans.insert(0, item)
+        self.update(plans=plans)
+
+    def delete_plans(self, ids):
+        ids = set(ids or [])
+        if not ids:
+            return
+        self.update(plans=[p for p in (self.data.get("plans") or []) if p.get("id") not in ids])
+
+    # ---------- 屏幕使用（前台应用时长，单位秒） ----------
+    def usage_add_bulk(self, pending: dict):
+        """把监控累计的 {日期: {应用: 秒}} 并入 usage_days 并保存（不触发界面刷新）。"""
+        if not pending:
+            return
+        days = {k: dict(v) for k, v in (self.data.get("usage_days") or {}).items()}
+        changed = False
+        for d, apps in pending.items():
+            if not apps:
+                continue
+            slot = days.setdefault(d, {})
+            for app, sec in apps.items():
+                if sec and sec > 0:
+                    slot[app] = int(slot.get(app, 0)) + int(sec)
+                    changed = True
+        if not changed:
+            return
+        cutoff = (dt.date.today() - dt.timedelta(days=30)).isoformat()
+        self.data["usage_days"] = {k: v for k, v in days.items() if k >= cutoff}
+        self.save()
+
+    def usage_day_total(self, day: str | None = None) -> int:
+        day = day or today_str()
+        return int(sum(((self.data.get("usage_days") or {}).get(day) or {}).values()))
+
+    def usage_today_seconds(self, pending: dict | None = None) -> int:
+        day = today_str()
+        total = self.usage_day_total(day)
+        if pending and day in pending:
+            total += sum(int(v) for v in pending[day].values())
+        return total
+
+    def usage_range_days(self, n: int = 7, pending: dict | None = None) -> list[tuple[str, int]]:
+        base = dt.date.today()
+        out = []
+        for i in range(n - 1, -1, -1):
+            d = (base - dt.timedelta(days=i)).isoformat()
+            total = self.usage_day_total(d)
+            if pending and d in pending:
+                total += sum(int(v) for v in pending[d].values())
+            out.append((d, total))
+        return out
+
+    def usage_apps(self, days: int = 1, pending: dict | None = None) -> list[tuple[str, int]]:
+        base = dt.date.today()
+        acc: dict[str, int] = {}
+        for i in range(max(0, days - 1), -1, -1):
+            d = (base - dt.timedelta(days=i)).isoformat()
+            for app, sec in ((self.data.get("usage_days") or {}).get(d) or {}).items():
+                acc[app] = acc.get(app, 0) + int(sec)
+            if pending and d in pending:
+                for app, sec in pending[d].items():
+                    acc[app] = acc.get(app, 0) + int(sec)
+        return sorted(acc.items(), key=lambda kv: kv[1], reverse=True)
+
+    # ---------- 使用提醒（今日额度 / 倒计时） ----------
+    def remind_set(self, on: bool | None = None, mode: str | None = None,
+                   minutes: int | None = None, vibrate: bool | None = None, start: bool = False):
+        d = self.data
+        mode = mode or d.get("usage_remind_mode", "quota")
+        minutes = max(1, min(600, int(minutes or d.get("usage_remind_minutes") or 60)))
+        now_ms = int(time.time() * 1000)
+        kw: dict = {"usage_remind_mode": mode, "usage_remind_minutes": minutes}
+        if vibrate is not None:
+            kw["usage_remind_vibrate"] = bool(vibrate)
+        if on is not None:
+            kw["usage_remind_on"] = bool(on)
+        if start:
+            kw["usage_remind_on"] = True
+            kw["usage_alert_active"] = False
+            kw["usage_quota_alert_day"] = ""
+            if mode == "countdown":
+                kw["usage_remind_cd_end"] = now_ms + minutes * 60_000
+            else:
+                kw["usage_remind_cd_end"] = 0
+        elif mode == "countdown" and not kw.get("usage_remind_on", d.get("usage_remind_on")):
+            kw["usage_remind_cd_end"] = 0
+        self.update(**kw)
+
+    def remind_dismiss(self):
+        self.update(usage_alert_active=False)
+
+    def check_reminder(self, today_seconds: int | None = None) -> bool:
+        """每秒由监控调用；达到条件就打开深红「时间到」并返回 True。"""
+        d = self.data
+        if not d.get("usage_remind_on") or d.get("usage_alert_active"):
+            return False
+        mode = d.get("usage_remind_mode", "quota")
+        minutes = int(d.get("usage_remind_minutes") or 60)
+        now_ms = int(time.time() * 1000)
+        if mode == "countdown":
+            end = int(d.get("usage_remind_cd_end") or 0)
+            if end > 0 and now_ms >= end:
+                self.update(usage_remind_cd_end=0, usage_remind_on=False, usage_alert_active=True)
+                return True
+            return False
+        day = today_str()
+        if d.get("usage_quota_alert_day") == day:
+            return False
+        total = today_seconds if today_seconds is not None else self.usage_today_seconds()
+        if total >= minutes * 60:
+            self.update(usage_quota_alert_day=day, usage_alert_active=True)
+            return True
+        return False
 
     # ---------- statistics ----------
     @staticmethod

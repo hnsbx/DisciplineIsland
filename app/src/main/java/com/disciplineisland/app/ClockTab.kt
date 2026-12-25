@@ -1,10 +1,9 @@
 package com.disciplineisland.app
 
-import android.widget.Toast
+import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -27,25 +25,25 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -59,21 +57,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -84,35 +79,41 @@ internal val ClockBgPresets = listOf(
     0xFFF2F5F2.toInt(), 0xFFFAF6EC.toInt()
 )
 
-internal fun formatRemaining(ms: Long): String {
-    val total = ((ms.coerceAtLeast(0L) + 999L) / 1000L)
-    val h = total / 3600
-    val m = (total % 3600) / 60
-    val s = total % 60
-    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
-    else String.format(Locale.US, "%02d:%02d", m, s)
-}
-
-internal fun formatDurationSec(sec: Int): String {
-    val s = sec.coerceAtLeast(0)
-    val h = s / 3600
-    val m = (s % 3600) / 60
-    val r = s % 60
+internal fun formatUsage(ms: Long): String {
+    val v = ms.coerceAtLeast(0L)
+    if (v < 60_000L) return if (v <= 0L) "0 分钟" else "不到 1 分钟"
+    val totalMin = v / 60_000L
+    val h = totalMin / 60
+    val m = totalMin % 60
     return when {
-        h > 0 && r == 0 && m == 0 -> "$h 小时"
-        h > 0 -> "$h 小时 $m 分"
-        m > 0 && r > 0 -> "$m 分 $r 秒"
-        m > 0 -> "$m 分钟"
-        else -> "$r 秒"
+        h > 0 && m > 0 -> "$h 小时 $m 分"
+        h > 0 -> "$h 小时"
+        else -> "$m 分钟"
     }
 }
 
-internal fun todoDetail(t: TodoItem): String = if (t.mode == "deadline") {
-    if (t.deadlineAt <= 0L) "未设置截止时刻"
-    else "截至 " + SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(t.deadlineAt))
-} else {
-    "时长 ${formatDurationSec(t.durationSec)}"
+internal fun formatMinutes(minutes: Int): String {
+    val m = minutes.coerceAtLeast(1)
+    val h = m / 60
+    val r = m % 60
+    return when {
+        h > 0 && r > 0 -> "$h 小时 $r 分"
+        h > 0 -> "$h 小时"
+        else -> "$m 分钟"
+    }
 }
+
+private fun appColor(pkg: String): Color {
+    val palette = listOf(
+        Color(0xFF2BAE67), Color(0xFF1F2024), Color(0xFFFB7299), Color(0xFF3B82F6),
+        Color(0xFFE07A5F), Color(0xFF8B5CF6), Color(0xFF0EA5E9), Color(0xFFF59E0B)
+    )
+    return palette[(pkg.hashCode() and 0x7FFFFFFF) % palette.size]
+}
+
+// ---------------------------------------------------------------------------
+// Tab 3: 时钟（上：屏幕使用；下：大屏时钟）
+// ---------------------------------------------------------------------------
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -120,27 +121,18 @@ fun ClockTab(state: IslandUiState) {
     val context = LocalContext.current
     val prefs = state.prefs
 
+    // ----- 大屏时钟状态 -----
     var clockBg by remember { mutableIntStateOf(prefs.getInt(IslandPrefs.KEY_CLOCK_BG, IslandPrefs.DEFAULT_CLOCK_BG)) }
     var clockPhoto by remember { mutableStateOf(prefs.getString(IslandPrefs.KEY_CLOCK_PHOTO, "") ?: "") }
     var showSeconds by remember { mutableStateOf(prefs.getBoolean(IslandPrefs.KEY_CLOCK_SHOW_SECONDS, true)) }
     var showDate by remember { mutableStateOf(prefs.getBoolean(IslandPrefs.KEY_CLOCK_SHOW_DATE, true)) }
     var keepOn by remember { mutableStateOf(prefs.getBoolean(IslandPrefs.KEY_CLOCK_KEEP_ON, true)) }
     var customColor by remember { mutableStateOf(false) }
-    var showAdd by remember { mutableStateOf(false) }
-    var finishedName by remember { mutableStateOf<String?>(null) }
-    var reload by remember { mutableIntStateOf(0) }
-
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            now = System.currentTimeMillis()
-            delay(250)
-        }
-    }
 
     val pickClockPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            val path = PhotoStore.copyFromUri(context, uri)
+            // 时钟背景用单独前缀保存，不再删掉悬浮窗的相册图片
+            val path = PhotoStore.copyFromUri(context, uri, PhotoStore.PREFIX_CLOCK)
             if (path != null) {
                 clockPhoto = path
                 prefs.edit().putString(IslandPrefs.KEY_CLOCK_PHOTO, path).apply()
@@ -148,17 +140,54 @@ fun ClockTab(state: IslandUiState) {
         }
     }
 
-    val active = ClockCountdown.active(prefs)
-    val activeRemaining = if (active != null) ClockCountdown.remainingMs(active, now) else 0L
-    LaunchedEffect(active?.id, active?.running, activeRemaining <= 0L) {
-        if (active != null && activeRemaining <= 0L) {
-            // The alarm receiver posts the notification; here we only reset the page state.
-            ClockCountdown.clearState(prefs)
-            finishedName = active.name
-            reload++
+    // ----- 屏幕使用 / 提醒状态 -----
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var granted by remember { mutableStateOf(UsageStore.granted(context)) }
+    var range by remember { mutableIntStateOf(0) } // 0 今日 / 1 近7日
+    var expanded by remember { mutableStateOf(false) }
+    var remindOn by remember { mutableStateOf(prefs.getBoolean(IslandPrefs.KEY_REMIND_ON, false)) }
+    var remindMode by remember { mutableStateOf(prefs.getString(IslandPrefs.KEY_REMIND_MODE, "quota") ?: "quota") }
+    var remindMinutes by remember { mutableIntStateOf(prefs.getInt(IslandPrefs.KEY_REMIND_MINUTES, 60)) }
+    var remindCdEnd by remember { mutableLongStateOf(prefs.getLong(IslandPrefs.KEY_REMIND_CD_END, 0L)) }
+    var alertActive by remember { mutableStateOf(prefs.getBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)) }
+    var showRemindSheet by remember { mutableStateOf(false) }
+
+    var daily by remember { mutableStateOf(List(7) { 0L }) }
+    var apps by remember { mutableStateOf<List<AppUsage>>(emptyList()) }
+    var usageTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            granted = UsageStore.granted(context)
+            remindOn = prefs.getBoolean(IslandPrefs.KEY_REMIND_ON, false)
+            remindMode = prefs.getString(IslandPrefs.KEY_REMIND_MODE, "quota") ?: "quota"
+            remindMinutes = prefs.getInt(IslandPrefs.KEY_REMIND_MINUTES, 60)
+            remindCdEnd = prefs.getLong(IslandPrefs.KEY_REMIND_CD_END, 0L)
+            alertActive = prefs.getBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)
+            delay(500)
         }
     }
-    val todos = remember(reload) { TodoStore.load(prefs) }
+
+    // 每 15 秒或切换范围 / 展开明细时重新统计
+    val usageBucket = (now / 15_000L).toInt()
+    LaunchedEffect(usageBucket, range, expanded, granted) {
+        if (granted) {
+            daily = UsageStore.dailyTotals(context, System.currentTimeMillis())
+            apps = if (expanded) {
+                UsageStore.appUsage(context, if (range == 0) 1 else 7, System.currentTimeMillis())
+            } else emptyList()
+            usageTick++
+        } else {
+            daily = List(7) { 0L }
+            apps = emptyList()
+        }
+    }
+
+    val todayTotal = daily.lastOrNull() ?: 0L
+    val weekTotal = daily.sum()
+    val shownTotal = if (range == 0) todayTotal else weekTotal
+    val limitMs = remindMinutes * 60_000L
 
     val photo = remember(clockPhoto) {
         if (clockPhoto.isNotEmpty()) PhotoStore.load(clockPhoto, 960) else null
@@ -175,40 +204,253 @@ fun ClockTab(state: IslandUiState) {
     ) {
         Column {
             Text("时钟", style = MaterialTheme.typography.headlineLarge, color = OnBg)
-            Text("横屏大屏时钟 + 待办倒计时", color = MutedText, style = MaterialTheme.typography.bodySmall)
+            Text("屏幕使用 · 大屏时钟", color = MutedText, style = MaterialTheme.typography.bodySmall)
         }
 
-        finishedName?.let { n ->
-            Surface(color = AccentDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+        // 「时间到」提醒条（在 App 内也能解除）
+        if (alertActive) {
+            Surface(color = RedSoft, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Row(
                     Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "⏰「$n」倒计时结束",
-                        color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        "⏰ 时间到啦，放下手机歇一会儿吧",
+                        color = Color(0xFF9B2F2F), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        "知道了", color = Accent, fontSize = 12.sp,
-                        modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable { finishedName = null }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                        "知道了", color = Color(0xFF9B2F2F), fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable {
+                            prefs.edit().putBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false).apply()
+                            alertActive = false
+                        }.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
             }
         }
 
-        // ---------------- 板块 1：大屏时钟 ----------------
+        // ---------------- 屏幕使用 ----------------
         Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(24.dp)) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("大屏时钟", style = MaterialTheme.typography.titleMedium, color = OnBg, modifier = Modifier.weight(1f))
-                    Text(
-                        "板块 1", color = Accent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clip(RoundedCornerShape(999.dp)).background(AccentDark)
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    Text("屏幕使用", style = MaterialTheme.typography.titleMedium, color = OnBg, modifier = Modifier.weight(1f))
+                    SegToggle(
+                        options = listOf("今日", "近7日"),
+                        selected = range,
+                        onSelect = { range = it }
                     )
                 }
+
+                if (!granted) {
+                    Text(
+                        "还没有「使用情况访问权限」，无法读取手机使用时间。开启后这里会显示今日与近7日的时长、各应用明细。",
+                        color = MutedText, fontSize = 12.sp, lineHeight = 17.sp
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "—",
+                            color = OnBg, fontSize = 28.sp, fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                                } catch (_: Exception) {
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("去开启权限", fontSize = 12.sp) }
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(
+                            formatUsage(shownTotal),
+                            color = OnBg, fontSize = 26.sp, fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            if (range == 0) "今日已用" else "近7日累计",
+                            color = SubtleText, fontSize = 10.5.sp,
+                            modifier = Modifier.padding(bottom = 5.dp)
+                        )
+                    }
+                    if (range == 1) {
+                        val avg = weekTotal / 7
+                        Text("日均 ${formatUsage(avg)}", color = SubtleText, fontSize = 11.sp)
+                        WeekBars(daily)
+                    }
+                }
+
+                Box(Modifier.fillMaxWidth().height(1.dp).background(OutlineSoft))
+
+                // 使用提醒一行
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)).background(AccentDark),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Notifications, contentDescription = null,
+                            tint = Accent, modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(9.dp))
+                    Column(
+                        Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).clickable { showRemindSheet = true }
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("使用提醒", color = OnBg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (remindMode == "countdown") "倒计时" else "今日额度",
+                                color = Accent, fontSize = 9.5.sp, fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(AccentDark)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                        val desc = when {
+                            remindMode == "countdown" -> {
+                                if (remindCdEnd > now) "还剩 ${formatRemaining(remindCdEnd - now)}后提醒"
+                                else "${formatMinutes(remindMinutes)}后提醒"
+                            }
+                            granted -> {
+                                val left = (limitMs - todayTotal).coerceAtLeast(0L)
+                                if (left <= 0L) "每日上限 ${formatMinutes(remindMinutes)} · 今日额度已用完"
+                                else "每日上限 ${formatMinutes(remindMinutes)} · 今日还剩 ${formatUsage(left)}"
+                            }
+                            else -> "每日上限 ${formatMinutes(remindMinutes)}"
+                        }
+                        Text(desc, color = SubtleText, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = remindOn,
+                        onCheckedChange = { on ->
+                            remindOn = on
+                            val e = prefs.edit().putBoolean(IslandPrefs.KEY_REMIND_ON, on)
+                            if (on && remindMode == "countdown" && remindCdEnd <= System.currentTimeMillis()) {
+                                val end = System.currentTimeMillis() + limitMs
+                                e.putLong(IslandPrefs.KEY_REMIND_CD_END, end)
+                                remindCdEnd = end
+                            }
+                            if (on) {
+                                e.remove(IslandPrefs.KEY_QUOTA_ALERT_DAY)
+                                e.putBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)
+                                alertActive = false
+                            }
+                            e.apply()
+                        },
+                        colors = switchColors()
+                    )
+                }
+                if (remindOn && granted) {
+                    val frac = when {
+                        remindMode == "countdown" -> {
+                            val total = limitMs.coerceAtLeast(1L)
+                            ((remindCdEnd - now).coerceAtLeast(0L).toFloat() / total).coerceIn(0f, 1f)
+                        }
+                        else -> (todayTotal.toFloat() / limitMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                    }
+                    Box(
+                        Modifier
+                            .padding(start = 39.dp)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(FieldBg)
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(frac)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(if (remindMode == "countdown") Accent else Accent)
+                        )
+                    }
+                }
+
+                Box(Modifier.fillMaxWidth().height(1.dp).background(OutlineSoft))
+
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .clickable { expanded = !expanded }.padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (expanded) "收起各应用明细" else "查看各应用明细",
+                        color = MutedText, fontSize = 12.sp, modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                        contentDescription = null, tint = SubtleText, modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                if (expanded) {
+                    if (!granted) {
+                        Text("开启使用情况访问权限后可查看各应用使用时间。", color = SubtleText, fontSize = 11.5.sp)
+                    } else if (apps.isEmpty()) {
+                        Text("暂时读不到应用使用数据。", color = SubtleText, fontSize = 11.5.sp)
+                    } else {
+                        val maxMs = apps.maxOf { it.ms }.coerceAtLeast(1L)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            apps.forEach { app ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        Modifier.size(22.dp).clip(RoundedCornerShape(7.dp)).background(appColor(app.pkg)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            app.label.take(1),
+                                            color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        app.label, color = OnBg, fontSize = 12.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.width(72.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Box(
+                                        Modifier.weight(1f).height(5.dp).clip(RoundedCornerShape(3.dp)).background(FieldBg)
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .fillMaxWidth((app.ms.toFloat() / maxMs).coerceIn(0.03f, 1f))
+                                                .height(5.dp)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .background(Accent.copy(alpha = 0.82f))
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        formatUsage(app.ms), color = MutedText, fontSize = 10.5.sp,
+                                        modifier = Modifier.width(62.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            Text(
+                                if (range == 0) "以上为今日各应用使用时间" else "以上为近 7 日各应用使用时间",
+                                color = SubtleText, fontSize = 10.5.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------------- 大屏时钟 ----------------
+        Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(24.dp)) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("大屏时钟", style = MaterialTheme.typography.titleMedium, color = OnBg)
 
                 Box(
                     Modifier.fillMaxWidth().aspectRatio(16f / 9.4f).clip(RoundedCornerShape(16.dp))
@@ -216,7 +458,7 @@ fun ClockTab(state: IslandUiState) {
                     contentAlignment = Alignment.Center
                 ) {
                     if (photo != null) {
-                        Image(
+                        androidx.compose.foundation.Image(
                             bitmap = photo.asImageBitmap(),
                             contentDescription = "大屏时钟背景预览",
                             contentScale = ContentScale.Crop,
@@ -239,7 +481,7 @@ fun ClockTab(state: IslandUiState) {
                 }
 
                 Button(
-                    onClick = { context.startActivity(android.content.Intent(context, ClockFullscreenActivity::class.java)) },
+                    onClick = { context.startActivity(Intent(context, ClockFullscreenActivity::class.java)) },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp)
                 ) {
@@ -326,52 +568,42 @@ fun ClockTab(state: IslandUiState) {
                 )
             }
         }
-
-        // ---------------- 板块 2：待办倒计时 ----------------
-        if (active != null) {
-            ActiveCountdownCard(
-                a = active,
-                remaining = activeRemaining,
-                onPauseResume = {
-                    if (active.running) ClockCountdown.pause(context) else ClockCountdown.resume(context)
-                    reload++
-                },
-                onStop = {
-                    ClockCountdown.stop(context)
-                    reload++
-                }
-            )
-        } else {
-            TodoListCard(
-                todos = todos,
-                now = now,
-                onAddClick = { showAdd = true },
-                onStart = { todo ->
-                    if (ClockCountdown.start(context, todo)) {
-                        finishedName = null
-                        reload++
-                    } else {
-                        val msg = if (todo.mode == "deadline" && todo.deadlineAt <= System.currentTimeMillis()) {
-                            "这个待办的截止时刻已经过了"
-                        } else "已有一个倒计时在跑，先结束它再开始新的"
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    }
-                },
-                onDelete = { todo ->
-                    TodoStore.save(prefs, todos.filter { it.id != todo.id })
-                    reload++
-                }
-            )
-        }
     }
 
-    if (showAdd) {
-        AddTodoSheet(
-            onDismiss = { showAdd = false },
-            onAdd = { todo ->
-                TodoStore.save(prefs, TodoStore.load(prefs) + todo)
-                showAdd = false
-                reload++
+    if (showRemindSheet) {
+        RemindSheet(
+            granted = granted,
+            totalToday = todayTotal,
+            mode = remindMode,
+            minutes = remindMinutes,
+            vibrate = prefs.getBoolean(IslandPrefs.KEY_REMIND_VIBRATE, true),
+            onDismiss = { showRemindSheet = false },
+            onSave = { newMode, newMinutes, newVibrate, start ->
+                val e = prefs.edit()
+                    .putString(IslandPrefs.KEY_REMIND_MODE, newMode)
+                    .putInt(IslandPrefs.KEY_REMIND_MINUTES, newMinutes)
+                    .putBoolean(IslandPrefs.KEY_REMIND_VIBRATE, newVibrate)
+                if (newMode == "countdown") {
+                    if (start) {
+                        e.putLong(IslandPrefs.KEY_REMIND_CD_END, System.currentTimeMillis() + newMinutes * 60_000L)
+                        e.putBoolean(IslandPrefs.KEY_REMIND_ON, true)
+                        e.putBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)
+                    }
+                } else {
+                    e.remove(IslandPrefs.KEY_REMIND_CD_END)
+                    if (start) {
+                        e.putBoolean(IslandPrefs.KEY_REMIND_ON, true)
+                        e.remove(IslandPrefs.KEY_QUOTA_ALERT_DAY)
+                        e.putBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)
+                    }
+                }
+                e.apply()
+                remindMode = newMode
+                remindMinutes = newMinutes
+                remindCdEnd = prefs.getLong(IslandPrefs.KEY_REMIND_CD_END, 0L)
+                remindOn = prefs.getBoolean(IslandPrefs.KEY_REMIND_ON, false)
+                alertActive = prefs.getBoolean(IslandPrefs.KEY_ALERT_ACTIVE, false)
+                showRemindSheet = false
             }
         )
     }
@@ -390,250 +622,160 @@ fun ClockTab(state: IslandUiState) {
     }
 }
 
+/** 今日 / 近7日 segmented toggle (two text options). */
 @Composable
-private fun ActiveCountdownCard(
-    a: ClockCountdown.Active,
-    remaining: Long,
-    onPauseResume: () -> Unit,
-    onStop: () -> Unit
-) {
-    val total = a.totalMs.coerceAtLeast(1L)
-    val frac = (remaining.toFloat() / total).coerceIn(0f, 1f)
-    Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(24.dp)) {
-        Column(Modifier.fillMaxWidth().padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("待办倒计时", style = MaterialTheme.typography.titleMedium, color = OnBg, modifier = Modifier.weight(1f))
-                Text(
-                    if (a.running) "进行中" else "已暂停",
-                    color = if (a.running) Accent else MutedText,
-                    fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clip(RoundedCornerShape(999.dp))
-                        .background(if (a.running) AccentDark else FieldBg)
-                        .padding(horizontal = 9.dp, vertical = 3.dp)
-                )
-            }
-            Box(
-                Modifier.padding(top = 10.dp, bottom = 6.dp).size(212.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Canvas(Modifier.matchParentSize()) {
-                    val sw = 14.dp.toPx()
-                    val inset = sw / 2f
-                    val arcSize = Size(size.width - sw, size.height - sw)
-                    val tl = Offset(inset, inset)
-                    drawArc(
-                        color = FieldBg, startAngle = -90f, sweepAngle = 360f, useCenter = false,
-                        topLeft = tl, size = arcSize, style = Stroke(sw, cap = StrokeCap.Round)
-                    )
-                    drawArc(
-                        color = Accent, startAngle = -90f, sweepAngle = 360f * frac, useCenter = false,
-                        topLeft = tl, size = arcSize, style = Stroke(sw, cap = StrokeCap.Round)
-                    )
-                }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        formatRemaining(remaining),
-                        fontSize = 42.sp, fontWeight = FontWeight.Bold, color = OnBg
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "${a.name} · 共 ${formatRemaining(total)}",
-                        fontSize = 11.sp, color = SubtleText
-                    )
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = onPauseResume,
-                    modifier = Modifier.weight(1f).height(46.dp),
-                    shape = RoundedCornerShape(15.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentDark, contentColor = Accent)
-                ) { Text(if (a.running) "暂停" else "继续", fontWeight = FontWeight.SemiBold) }
-                OutlinedButton(
-                    onClick = onStop,
-                    modifier = Modifier.weight(1f).height(46.dp),
-                    shape = RoundedCornerShape(15.dp)
-                ) { Text("结束", fontWeight = FontWeight.SemiBold) }
-            }
+private fun SegToggle(options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    Row(
+        Modifier.clip(RoundedCornerShape(999.dp)).background(FieldBg).padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        options.forEachIndexed { i, label ->
+            val on = i == selected
             Text(
-                "切到后台照常计时，到点会通知 + 震动",
-                color = SubtleText, fontSize = 11.sp, modifier = Modifier.padding(top = 10.dp)
+                label,
+                color = if (on) Accent else MutedText,
+                fontSize = 11.sp,
+                fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (on) CardBg else Color.Transparent)
+                    .clickable { onSelect(i) }
+                    .padding(horizontal = 10.dp, vertical = 3.dp)
             )
         }
     }
 }
 
+/** Seven bars, oldest on the left and today on the right. */
 @Composable
-private fun TodoListCard(
-    todos: List<TodoItem>,
-    now: Long,
-    onAddClick: () -> Unit,
-    onStart: (TodoItem) -> Unit,
-    onDelete: (TodoItem) -> Unit
-) {
-    Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(24.dp)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("待办倒计时", style = MaterialTheme.typography.titleMedium, color = OnBg, modifier = Modifier.weight(1f))
-                Text(
-                    "＋ 新建待办", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clip(RoundedCornerShape(999.dp)).background(AccentDark)
-                        .clickable { onAddClick() }.padding(horizontal = 10.dp, vertical = 5.dp)
-                )
-            }
-            if (todos.isEmpty()) {
-                Text(
-                    "还没有待办。点「＋ 新建待办」加一个，设置时长或截至时刻，点开始就会倒计时。",
-                    color = MutedText, style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)
-                )
-            }
-            todos.forEach { todo ->
-                val expired = todo.mode == "deadline" && todo.deadlineAt <= now
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        Modifier.size(34.dp).clip(RoundedCornerShape(11.dp)).background(AccentDark),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(todo.name.take(1), color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            todo.name, color = OnBg, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
-                            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                        )
-                        Text(todoDetail(todo), color = SubtleText, fontSize = 11.sp)
-                    }
-                    if (expired) {
-                        Text("已过期", color = SubtleText, fontSize = 11.sp)
-                    } else {
-                        FilledTonalButton(
-                            onClick = { onStart(todo) },
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = Accent, contentColor = Color.White
-                            )
-                        ) { Text("开始", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                    }
-                    IconButton(onClick = { onDelete(todo) }) {
-                        Icon(
-                            Icons.Default.Delete, contentDescription = "删除待办",
-                            tint = SubtleText, modifier = Modifier.size(18.dp)
-                        )
-                    }
+private fun WeekBars(daily: List<Long>) {
+    val maxVal = (daily.maxOrNull() ?: 0L).coerceAtLeast(1L)
+    val weekLabels = listOf("一", "二", "三", "四", "五", "六", "日")
+    val todayCal = Calendar.getInstance()
+    val todayIdx = (todayCal.get(Calendar.DAY_OF_WEEK) + 5) % 7
+    Row(
+        Modifier.fillMaxWidth().height(92.dp).padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Bottom
+    ) {
+        daily.forEachIndexed { i, ms ->
+            val isToday = i == 6
+            val hDp = ((ms.toFloat() / maxVal) * 52f).coerceAtLeast(if (ms > 0) 4f else 2f)
+            Column(
+                Modifier.weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Bottom
+            ) {
+                if (isToday) {
+                    Text(
+                        formatUsage(ms).replace(" 分钟", "分").replace(" 小时 ", "h").replace(" 小时", "h"),
+                        color = Accent, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, maxLines = 1
+                    )
                 }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(hDp.dp)
+                        .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp, bottomStart = 3.dp, bottomEnd = 3.dp))
+                        .background(if (isToday) Accent else Color(0xFFB4DACB))
+                )
+                Text(
+                    if (isToday) "今" else weekLabels[(todayIdx - (6 - i) + 7) % 7],
+                    color = if (isToday) Accent else SubtleText,
+                    fontSize = 9.5.sp,
+                    fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal
+                )
             }
         }
     }
 }
 
+/** Bottom sheet: switch between 今日额度 and 倒计时, pick minutes, toggle vibration, start. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AddTodoSheet(onDismiss: () -> Unit, onAdd: (TodoItem) -> Unit) {
+private fun RemindSheet(
+    granted: Boolean,
+    totalToday: Long,
+    mode: String,
+    minutes: Int,
+    vibrate: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (String, Int, Boolean, Boolean) -> Unit
+) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val context = LocalContext.current
-    var name by remember { mutableStateOf("") }
-    var mode by remember { mutableStateOf("duration") }
-    var minStr by remember { mutableStateOf("25") }
-    var secStr by remember { mutableStateOf("0") }
-    var deadline by remember { mutableLongStateOf(System.currentTimeMillis() + 3600_000L) }
-
-    val totalSec = (minStr.toIntOrNull() ?: 0) * 60 + (secStr.toIntOrNull() ?: 0)
-    val canAdd = name.isNotBlank() && if (mode == "duration") totalSec > 0 else deadline > System.currentTimeMillis()
+    var selMode by remember { mutableStateOf(mode) }
+    var custom by remember { mutableStateOf(minutes) }
+    var customText by remember { mutableStateOf(minutes.toString()) }
+    var vib by remember { mutableStateOf(vibrate) }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = CardBg) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("新建待办", style = MaterialTheme.typography.titleLarge, color = OnBg)
+            Text("使用提醒", style = MaterialTheme.typography.titleLarge, color = OnBg)
+            Text(
+                "到点后悬浮窗会变深红并显示「时间到」；轻点悬浮窗，或在这里点「知道了」即可解除。",
+                color = MutedText, fontSize = 12.sp, lineHeight = 17.sp
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = selMode == "quota", onClick = { selMode = "quota" },
+                    label = { Text("今日额度") }, colors = chipColors()
+                )
+                FilterChip(
+                    selected = selMode == "countdown", onClick = { selMode = "countdown" },
+                    label = { Text("倒计时") }, colors = chipColors()
+                )
+            }
+            Text(
+                if (selMode == "quota") "每天使用手机累计达到额度时提醒一次"
+                else "从现在开始倒计时，时间到提醒一次",
+                color = MutedText, fontSize = 12.sp
+            )
+            Text("时长：${formatMinutes(custom)}", color = OnBg, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(15, 30, 60, 90, 120).forEach { m ->
+                    FilterChip(
+                        selected = custom == m,
+                        onClick = { custom = m; customText = m.toString() },
+                        label = { Text("$m 分", fontSize = 12.sp) },
+                        colors = chipColors()
+                    )
+                }
+            }
             OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
+                value = customText,
+                onValueChange = { s ->
+                    customText = s.filter { it.isDigit() }.take(3)
+                    val v = customText.toIntOrNull()
+                    if (v != null && v in 1..600) custom = v
+                },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("待办名称") },
-                placeholder = { Text("例如：背单词 / 拉伸 / 跑步") }
+                label = { Text("自定义分钟（1–600）") }
             )
-            Text("计时方式", color = OnBg, style = MaterialTheme.typography.bodyMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = mode == "duration", onClick = { mode = "duration" }, label = { Text("时长") }, colors = chipColors())
-                FilterChip(selected = mode == "deadline", onClick = { mode = "deadline" }, label = { Text("截至时刻") }, colors = chipColors())
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("震动提醒", color = OnBg, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Switch(checked = vib, onCheckedChange = { vib = it }, colors = switchColors())
             }
-            if (mode == "duration") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(15, 25, 45, 60).forEach { m ->
-                        FilterChip(
-                            selected = (minStr.toIntOrNull() == m) && (secStr.toIntOrNull() ?: 0) == 0,
-                            onClick = { minStr = m.toString(); secStr = "0" },
-                            label = { Text("$m 分钟", fontSize = 12.sp) },
-                            colors = chipColors()
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = minStr,
-                        onValueChange = { s -> minStr = s.filter { it.isDigit() }.take(3) },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        label = { Text("分") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                    )
-                    OutlinedTextField(
-                        value = secStr,
-                        onValueChange = { s -> secStr = s.filter { it.isDigit() }.take(2) },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        label = { Text("秒") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                    )
-                }
+            if (selMode == "quota") {
                 Text(
-                    if (totalSec > 0) "点开始后倒计时 ${formatDurationSec(totalSec)}" else "请填写大于 0 的时长",
-                    color = SubtleText, fontSize = 12.sp
+                    if (!granted) "需要先开启系统「使用情况访问权限」才能统计今日使用时长。"
+                    else if (custom * 60_000L <= totalToday) "今日已用 ${formatUsage(totalToday)}，已超过该额度，开启后会立刻提醒。"
+                    else "今日已用 ${formatUsage(totalToday)}，额度还剩 ${formatUsage(custom * 60_000L - totalToday)}。",
+                    color = if (granted && custom * 60_000L <= totalToday) Color(0xFFB23A3A) else SubtleText,
+                    fontSize = 11.5.sp, lineHeight = 16.sp
                 )
             } else {
-                Surface(
-                    onClick = { pickTargetDateTime(context, deadline) { deadline = it } },
-                    shape = RoundedCornerShape(14.dp),
-                    color = FieldBg,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                        Text("截至时刻", color = MutedText, fontSize = 11.sp)
-                        Text(
-                            SimpleDateFormat("yyyy年M月d日 HH:mm", Locale.CHINA).format(Date(deadline)),
-                            color = OnBg, style = MaterialTheme.typography.titleMedium
-                        )
-                        Text("点击修改", color = Accent, fontSize = 11.sp)
-                    }
-                }
-                Text(
-                    "点开始后按“现在 → 截止时刻”的剩余时间倒计时；到点归零。过期后不能再开始。",
-                    color = SubtleText, fontSize = 12.sp, lineHeight = 17.sp
-                )
+                Text("将在 ${formatMinutes(custom)}后提醒；同一时刻只跑一个倒计时提醒。", color = SubtleText, fontSize = 11.5.sp)
             }
             Button(
-                onClick = {
-                    onAdd(
-                        TodoItem(
-                            id = TodoStore.newId(),
-                            name = name.trim(),
-                            mode = mode,
-                            durationSec = totalSec.coerceAtLeast(1),
-                            deadlineAt = deadline
-                        )
-                    )
-                },
-                enabled = canAdd,
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("添加") }
+                onClick = { onSave(selMode, custom.coerceIn(1, 600), vib, true) },
+                enabled = custom in 1..600,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            ) { Text(if (selMode == "quota") "开启提醒" else "开始倒计时提醒") }
         }
     }
 }
